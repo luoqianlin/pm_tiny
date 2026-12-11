@@ -205,9 +205,7 @@ int run_slow_log(const std::string &name) {
         return 3;
     }
     std::this_thread::sleep_for(std::chrono::seconds(10));
-    // Keep this client stalled while a second client checks that the daemon
-    // remains responsive.  Pipe buffers may retain unread bytes after the
-    // server closes a session, so observing disconnect directly is unreliable.
+    // Keep this client stalled while a second client checks the daemon.
     HANDLE probe = connect_pipe();
     if (probe == INVALID_HANDLE_VALUE) {
         CloseHandle(pipe);
@@ -220,8 +218,42 @@ int run_slow_log(const std::string &name) {
     const bool healthy = write_all(probe, version.data(), version.size()) &&
         read_response(probe, response) && response_status(response, status, message) && status == 0;
     CloseHandle(probe);
+    if (!healthy) {
+        CloseHandle(pipe);
+        return 5;
+    }
+
+    pm_tiny::protocol_decoder decoder;
+    std::vector<std::uint8_t> buffer(16 * 1024);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    bool skipped = false;
+    bool resumed = false;
+    while (!resumed && std::chrono::steady_clock::now() < deadline) {
+        DWORD available = 0;
+        if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr)) break;
+        if (available == 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            continue;
+        }
+        DWORD count = 0;
+        const auto size = (std::min)(available, static_cast<DWORD>(buffer.size()));
+        if (!ReadFile(pipe, buffer.data(), size, &count, nullptr)) break;
+        decoder.feed(buffer.data(), count);
+        while (!decoder.empty()) {
+            const auto frame = decoder.pop();
+            if (!(frame.flags & pm_tiny::protocol_flag_stream)) continue;
+            pm_tiny::iframe_stream stream(frame.payload);
+            std::int32_t type = 0;
+            std::string text;
+            stream >> type >> text;
+            if (text.find("some live log output was skipped") != std::string::npos)
+                skipped = true;
+            else if (skipped && type == 1 && !text.empty())
+                resumed = true;
+        }
+    }
     CloseHandle(pipe);
-    return healthy ? 0 : 5;
+    return resumed ? 0 : 6;
 }
 
 std::wstring quote_argument(const std::wstring &value) {

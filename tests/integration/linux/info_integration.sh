@@ -39,7 +39,8 @@ import json, os, sys
 path, root, mode, expected_version = sys.argv[1:]
 with open(path, encoding="utf-8") as stream:
     data = json.load(stream)
-assert data["schema_version"] == 1
+assert data["schema_version"] == 3
+assert data["capabilities"]["event_cursor"] is True
 assert data["identity"]["version"] == expected_version
 assert data["identity"]["protocol_version"] == 3
 assert data["identity"]["pid"] > 0
@@ -56,6 +57,7 @@ assert data["process_tree"]["requested_mode"]["value"] == "process_group"
 assert data["process_tree"]["requested_mode"]["source"] == "environment"
 assert data["process_tree"]["effective_mode"] == "process_group"
 assert isinstance(data["ipc"]["allowed_uids"]["value"], list)
+assert data["events_persistence"] == {"degraded": False, "last_error": "", "failure_count": 0}
 PY
     PM_TINY_HOME="$TEST_ROOT" "$BIN/pm" info | grep -q '^Configuration$'
 }
@@ -74,3 +76,26 @@ PM_TINY_HOME="$TEST_ROOT" PM_TINY_PROCESS_TREE_MODE=process_group \
 wait_for_socket
 assert_info daemon
 PM_TINY_HOME="$TEST_ROOT" "$BIN/pm" quit >/dev/null
+
+# A directory in place of events.jsonl reliably rejects opening on every UID.
+for _ in $(seq 1 100); do
+    if [ ! -S "$TEST_ROOT/pm_tinyd.sock" ]; then break; fi
+    sleep 0.05
+done
+mv "$TEST_ROOT/events.jsonl" "$TEST_ROOT/events.previous.jsonl"
+mkdir "$TEST_ROOT/events.jsonl"
+PM_TINY_HOME="$TEST_ROOT" PM_TINY_PROCESS_TREE_MODE=process_group \
+    "$BIN/pm_tiny" -c "$TEST_ROOT/pm_tiny.yaml" --home "$TEST_ROOT" &
+FOREGROUND_PID=$!
+wait_for_socket
+PM_TINY_HOME="$TEST_ROOT" "$BIN/pm" info --json > "$TEST_ROOT/degraded-info.json"
+python3 - "$TEST_ROOT/degraded-info.json" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+assert data["events_persistence"]["degraded"] is True
+assert data["events_persistence"]["last_error"]
+assert data["events_persistence"]["failure_count"] >= 1
+PY
+PM_TINY_HOME="$TEST_ROOT" "$BIN/pm" quit >/dev/null
+wait "$FOREGROUND_PID"
+FOREGROUND_PID=

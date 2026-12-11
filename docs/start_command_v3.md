@@ -9,7 +9,9 @@ pm start <name> [options] -- <executable> [args...]
 
 名称始终由用户提供。没有 `--` 时只允许启动 daemon 已有定义；名称不存在立即失败。带 `--` 时只允许创建新定义；同名定义已存在立即失败。`--` 后的参数按操作系统已经完成的 argv 分词结果逐项传输，空字符串、包含空格的参数、顺序以及以 `-` 开头的参数都不会再次解析。
 
-定义选项为 `--cwd`、`--kill-timeout`、`--user`、可重复的 `--env`、可重复的 `--depends-on`、`--start-timeout`、`--failure-action`、`--heartbeat-timeout`、`--oom-score-adj`、`--daemon`/`--no-daemon`、`--pty`/`--no-pty`、五项重启策略，以及 `--log-mode split|combined`、`--log-dir`、`--log-file-name`、`--log-max-size-kb`、`--log-archive-count`。旧的下划线选项、`--name` 和自动名称推导已删除。
+`cwd` 是受管程序定义的一部分。动态创建省略 `--cwd` 时，CLI 会把调用时的当前目录解析为绝对路径并持久化；显式指定 `--cwd` 时也会在创建前解析为绝对路径。daemon 不会在工作目录失效后回退到其他目录：当前进程可以继续保持 `online`，但删除 cwd 会使后续 `start`、自动重启和 reload 失败。`pm save` 会在事务写入前检查所有定义的 cwd；任一 cwd 不存在或不是目录时，保存以非零状态原子拒绝，既有配置不变。
+
+定义选项为 `--cwd`、`--kill-timeout`、`--user`、可重复的 `--env`、可重复的 `--depends-on`、`--start-timeout`、`--failure-action`、`--heartbeat-timeout`、`--oom-score-adj`、`--daemon`/`--no-daemon`、`--pty`/`--no-pty`、五项重启策略，以及 `--log-mode split|combined`、`--log-dir`、`--log-file-name`、`--log-max-size-kb`、`--log-archive-count`、`--memory-limit-kb`、`--memory-threshold-kb`、`--memory-threshold-samples`、`--memory-check-interval-s`。旧的下划线选项、`--name` 和自动名称推导已删除。
 
 动态定义继承 CLI 环境，但过滤所有 `PM_TINY_*`。显式 `--env KEY=VALUE` 覆盖同名继承值；显式设置 `PM_TINY_*` 会在 CLI 解析阶段失败。`pm save` 在三平台都将完整继承快照写入 `schema: 1` 的 YAML sidecar；显式覆盖统一保留在 `prog.yaml` 的 `env_vars`，reload 后仍由显式值优先。3.1 不读取旧的无扩展名逐行环境文件，也不接受旧 Windows `inherited_env` 字段。
 

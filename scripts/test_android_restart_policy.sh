@@ -58,7 +58,7 @@ try:
     item = next(item for item in data["processes"] if item["name"] == "crash_loop")
 except Exception:
     raise SystemExit(1)
-assert data["schema_version"] == 5
+assert data["schema_version"] == 6
 assert item["state"] == "stopped"
 assert item["restart_count"] == expected
 assert item["restart_pending"] is False

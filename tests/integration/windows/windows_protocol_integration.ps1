@@ -2,6 +2,7 @@ param(
     [Parameter(Mandatory = $true)][string]$Daemon,
     [Parameter(Mandatory = $true)][string]$Cli,
     [Parameter(Mandatory = $true)][string]$SdkProbe,
+    [Parameter(Mandatory = $true)][string]$MemoryFixture,
     [Parameter(Mandatory = $true)][string]$ProtocolProbe,
     [Parameter(Mandatory = $true)][string]$TreeFixture,
     [Parameter(Mandatory = $true)][string]$SourceDir,
@@ -291,8 +292,16 @@ function Run-MainProtocolScenario {
 
     Assert-Contains (Invoke-Pm @("version")) "pm_tiny: $script:ExpectedVersion" "version"
     $daemonInfo = Invoke-Pm @("info", "--json") | ConvertFrom-Json
-    if ($daemonInfo.schema_version -ne 1 -or $daemonInfo.identity.platform -ne "windows") {
+    if ($daemonInfo.schema_version -ne 3 -or $daemonInfo.identity.platform -ne "windows") {
         throw "daemon info identity/schema mismatch"
+    }
+    if ($daemonInfo.capabilities.event_cursor -ne $true) {
+        throw "daemon info did not report event cursor support"
+    }
+    if ($daemonInfo.events_persistence.degraded -ne $false -or
+        $daemonInfo.events_persistence.last_error -ne "" -or
+        $daemonInfo.events_persistence.failure_count -ne 0) {
+        throw "daemon info event persistence health mismatch"
     }
     if ($daemonInfo.runtime.mode -ne "foreground" -or
         $daemonInfo.process_tree.effective_mode -ne "job_object") {
@@ -317,6 +326,10 @@ function Run-MainProtocolScenario {
     Assert-Contains (Invoke-Pm @("restart", "app")) "app" "restart list"
     Assert-Contains (Invoke-Pm @("stop", "app")) "app" "stop list"
     Wait-For-State "app" "stopped" 10 "app stopped state"
+    $stopEvents = Invoke-Pm @("events", "app", "--limit", "50", "--json") | ConvertFrom-Json
+    if (-not ($stopEvents.events | Where-Object { $_.event -eq "stop" -and $_.name -eq "app" })) {
+        throw "Windows stop event was not recorded"
+    }
 
     Assert-Contains (Invoke-Pm @("start", "app")) 'started `app` pid=' "start for generation log"
     $logOutput = Invoke-Pm @("log", "app")
@@ -326,6 +339,10 @@ function Run-MainProtocolScenario {
     if (Test-Path (Join-Path $work "prog.yaml.tmp")) { throw "transactional save left a temporary file" }
     Assert-Contains (Invoke-Pm @("reload")) "app" "reload list"
     Assert-Contains (Invoke-Pm @("delete", "app")) "Total:" "delete list"
+    $deleteEvents = Invoke-Pm @("events", "", "--limit", "50", "--json") | ConvertFrom-Json
+    if (-not ($deleteEvents.events | Where-Object { $_.event -eq "delete" -and $_.name -eq "app" })) {
+        throw "Windows delete event was not recorded"
+    }
     Assert-Contains (Invoke-PmExpectedFailure @("inspect", "app")) "process not found" "missing inspect"
     Assert-Contains (Invoke-PmExpectedFailure @("stop", "missing")) "process not found" "missing stop"
     Assert-Contains (Invoke-PmExpectedFailure @("start", "missing")) "process not found" "missing start definition"
@@ -352,7 +369,7 @@ function Run-DynamicStartScenario {
         $env:V3_TEST_MARKER = "inherited"
         $missingCwd = Join-Path $work "missing-cwd"
         Assert-Contains (Invoke-PmFailure @("start", "missing-cwd", "--cwd", $missingCwd,
-            "--", "powershell.exe")) "directory not found" "missing cwd validation"
+            "--", "powershell.exe")) "working directory does not exist" "missing cwd validation"
         $cwdFile = Join-Path $work "cwd-file"
         Write-Utf8NoBom $cwdFile "not a directory"
         Assert-Contains (Invoke-PmFailure @("start", "file-cwd", "--cwd", $cwdFile,
@@ -386,6 +403,25 @@ function Run-DynamicStartScenario {
         $sidecar = Get-Content (Join-Path $work "environ\dynamic.yaml") -Raw
         Assert-Contains $sidecar "schema: 1" "saved environment sidecar schema"
         Assert-Contains $sidecar "V3_TEST_MARKER=inherited" "saved inherited environment sidecar"
+
+        $staleCwd = Join-Path $work "stale-cwd"
+        New-Item -ItemType Directory -Force -Path $staleCwd | Out-Null
+        Assert-Contains (Invoke-Pm @("start", "stale-cwd", "--cwd", $staleCwd,
+            "--no-daemon", "--", "powershell.exe", "-NoProfile", "-Command",
+            "Start-Sleep -Seconds 60")) 'started `stale-cwd` pid=' "stale cwd start"
+        Assert-Empty (Invoke-Pm @("save")) "stale cwd baseline save"
+        Invoke-Pm @("stop", "stale-cwd", "--no-list") | Out-Null
+        Remove-Item -Recurse -Force $staleCwd
+        $staleBefore = Get-Content (Join-Path $work "prog.yaml") -Raw
+        Assert-Contains (Invoke-PmExpectedFailure @("save")) "working directory does not exist" `
+            "stale cwd save rejection"
+        $staleAfter = Get-Content (Join-Path $work "prog.yaml") -Raw
+        if ($staleBefore -ne $staleAfter) { throw "invalid cwd save changed prog.yaml" }
+        Assert-Contains (Invoke-PmExpectedFailure @("start", "stale-cwd")) "working directory does not exist" `
+            "stale cwd start rejection"
+        Invoke-Pm @("delete", "stale-cwd", "--no-list") | Out-Null
+        Assert-Empty (Invoke-Pm @("save")) "save after stale cwd cleanup"
+
         Assert-Contains (Invoke-PmExpectedFailure @("start", "dynamic", "--", "powershell.exe")) `
             "process already exists" "dynamic name conflict"
         Assert-Contains (Invoke-PmExpectedFailure @("start", "broken", "--", "Z:\missing\pm_tiny.exe")) `
@@ -995,7 +1031,7 @@ function Run-ConcurrentControlScenario {
     }
     Wait-ConcurrentPm $wave "wave2"
     $status = Invoke-Pm @("list", "--json") | ConvertFrom-Json
-    if ($status.schema_version -ne 5 -or $null -eq $status.processes) {
+    if ($status.schema_version -ne 6 -or $null -eq $status.processes) {
         throw "daemon returned invalid process list after concurrent control wave"
     }
     Assert-Contains (Invoke-Pm @("version")) "pm_tiny: $script:ExpectedVersion" "daemon after concurrent lifecycle wave"
@@ -1152,6 +1188,73 @@ function Run-SdkScenario {
     Assert-Contains $daemonLog "heartbeat timeout ignored because failure_action is skip" "SDK heartbeat skip"
     Assert-Contains $daemonLog "heartbeat timeout restart requested" "SDK heartbeat restart"
     Stop-TestDaemon
+}
+
+function Run-MemoryBreachScenario {
+    Write-Host "[windows-integration] memory breach scenario"
+    $work = Join-Path $ArtifactsDir "memory-breach"
+    New-Item -ItemType Directory -Force -Path $work | Out-Null
+    $config = Join-Path $work "pm_tiny.yaml"
+    Write-TestConfig $config @"
+- name: memory_probe
+  executable: $(Yaml-Quote $MemoryFixture)
+  args: ["16384", "60000"]
+  cwd: $(Yaml-Quote $work)
+  daemon: false
+  start_timeout: -1
+  heartbeat_timeout: -1
+  failure_action: restart
+  restart_delay_ms: 0
+  restart_max_delay_ms: 0
+  restart_window_ms: 10000
+  restart_max_attempts: 1
+  memory_threshold_kb: 4096
+  memory_threshold_samples: 2
+  memory_check_interval_s: 1
+"@
+    Start-TestDaemon "memory-breach" $config
+    try {
+        Wait-For {
+            $status = Invoke-Pm @("list", "--json") | ConvertFrom-Json
+            $item = @($status.processes | Where-Object { $_.name -eq "memory_probe" })[0]
+            $null -ne $item -and $item.generation -ge 2
+        } 12 "memory breach restart generation"
+        $status = Invoke-Pm @("list", "--json") | ConvertFrom-Json
+        $item = @($status.processes | Where-Object { $_.name -eq "memory_probe" })[0]
+        if ($item.peak_memory_kib -le 4096) {
+            throw "memory fixture peak RSS did not exceed threshold: $($item.peak_memory_kib) KiB"
+        }
+        $events = Invoke-Pm @("events", "memory_probe", "--limit", "50", "--json") | ConvertFrom-Json
+        if (@($events.events | Where-Object { $_.event -eq "memory_breach" -and $_.value_kib -gt 4096 }).Count -eq 0) {
+            throw "memory_breach event was not recorded"
+        }
+        if (@($events.events | Where-Object { $_.event -eq "restart_scheduled" }).Count -eq 0) {
+            throw "restart_scheduled event was not recorded after memory breach"
+        }
+        $recent = Invoke-Pm @("events", "memory_probe", "--limit", "1", "--json") | ConvertFrom-Json
+        $first = Invoke-Pm @("events", "memory_probe", "--after", "0", "--limit", "1", "--json") | ConvertFrom-Json
+        if ($recent.events[0].event_id -le $first.events[0].event_id -or
+            $first.next_after -ne $first.events[0].event_id -or $first.cursor_expired) {
+            throw "events should preserve recent queries and allow resuming from an explicit cursor"
+        }
+        $wait = Invoke-Pm @("wait", "memory_probe", "--state", "starting", "--generation",
+                            [string]$item.generation, "--timeout-ms", "1000", "--json") |
+            ConvertFrom-Json
+        if (!$wait.ok -or $wait.state -ne "starting" -or $wait.generation -ne $item.generation) {
+            throw "wait did not observe the restarted process"
+        }
+        $timedOut = Invoke-PmExpectedFailure @("wait", "missing_agent_probe", "--timeout-ms", "10",
+                                              "--interval-ms", "3000", "--json") | ConvertFrom-Json
+        if ($timedOut.ok -or $timedOut.error.code -ne "TIMEOUT" -or $timedOut.elapsed_ms -ge 2000) {
+            throw "wait did not report the condition timeout"
+        }
+        $capabilities = Invoke-Pm @("capabilities", "--json") | ConvertFrom-Json
+        if (!$capabilities.features.event_cursor -or !$capabilities.features.wait) {
+            throw "Windows capabilities omitted the agent commands"
+        }
+    } finally {
+        Stop-TestDaemon
+    }
 }
 
 function Run-StartTimeoutScenario {
@@ -1508,7 +1611,7 @@ function Run-LogClientIsolationScenario {
     Assert-Contains (Invoke-Pm @("start", "flood", "--no-daemon", "--", "powershell.exe",
         "-NoProfile", "-Command", $command)) 'started `flood` pid=' "log flood start"
     & $ProtocolProbe "slow-log" "flood"
-    if ($LASTEXITCODE -ne 0) { throw "slow log client was not isolated" }
+    if ($LASTEXITCODE -ne 0) { throw "slow log client did not resume after a skip notice" }
     Assert-Contains (Invoke-Pm @("version")) "pm_tiny: $script:ExpectedVersion" "daemon after slow log client"
     Wait-For-State "flood" "online" 5 "flood remains online after slow client disconnect"
 
@@ -1556,6 +1659,15 @@ for ($index = 0; $index -lt 4; $index++) {
         $paths = @($base, "$base.1", "$base.2")
         for ($index = 0; $index -lt $paths.Count; $index++) {
             $path = $paths[$index]
+            # Process exit is reported before the background writer flushes and closes the file.
+            Wait-For {
+                try {
+                    $bytes = [IO.File]::ReadAllBytes($path)
+                    $bytes.Length -eq 1024 -and $bytes[0] -eq $entry.expected[$index]
+                } catch {
+                    $false
+                }
+            } 5 "rotation archive $path"
             if (-not (Test-Path -LiteralPath $path)) { throw "rotation archive is missing: $path" }
             if ((Get-Item -LiteralPath $path).Length -ne 1024) {
                 throw "rotation archive has unexpected size: $path"
@@ -1570,7 +1682,61 @@ for ($index = 0; $index -lt 4; $index++) {
     Stop-TestDaemon
 }
 
+function Run-EventPersistenceFailureScenario {
+    $work = Join-Path $ArtifactsDir "event-persistence-failure"
+    New-Item -ItemType Directory -Force -Path (Join-Path $work "events.jsonl") | Out-Null
+    $config = Join-Path $work "pm_tiny.yaml"
+    Write-TestConfig $config "[]`n"
+    Start-TestDaemon "event-persistence-failure" $config
+    try {
+        $info = Invoke-Pm @("info", "--json") | ConvertFrom-Json
+        if ($info.events_persistence.degraded -ne $true -or
+            [string]::IsNullOrEmpty($info.events_persistence.last_error) -or
+            $info.events_persistence.failure_count -lt 1) {
+            throw "initial event log failure was not observable"
+        }
+    } finally {
+        Stop-TestDaemon
+    }
+}
+
+function Run-WaitDeadlineScenario {
+    $previous = $env:PM_TINY_PIPE_NAME
+    $pipeName = "pm_tiny_wait_test_$PID"
+    $env:PM_TINY_PIPE_NAME = "\\.\pipe\$pipeName"
+    $pipe = [IO.Pipes.NamedPipeServerStream]::new($pipeName, [IO.Pipes.PipeDirection]::InOut, 1,
+        [IO.Pipes.PipeTransmissionMode]::Byte, [IO.Pipes.PipeOptions]::Asynchronous)
+    $clientProcess = [Diagnostics.Process]::new()
+    $clientProcess.StartInfo.FileName = $Cli
+    $clientProcess.StartInfo.Arguments = "wait absent --timeout-ms 300 --json"
+    $clientProcess.StartInfo.UseShellExecute = $false
+    $clientProcess.StartInfo.RedirectStandardOutput = $true
+    $started = $false
+    try {
+        $connection = $pipe.BeginWaitForConnection($null, $null)
+        $started = $clientProcess.Start()
+        if (-not $started) { throw "could not start pm wait" }
+        if (-not $connection.AsyncWaitHandle.WaitOne(2000)) { throw "pm wait did not connect" }
+        $pipe.EndWaitForConnection($connection)
+        if (-not $clientProcess.WaitForExit(2000)) { throw "pm wait exceeded its deadline on a slow server" }
+        $output = $clientProcess.StandardOutput.ReadToEnd()
+        $output | Set-Content -LiteralPath (Join-Path $ArtifactsDir "wait-stall.json") -Encoding utf8
+        $response = $output | ConvertFrom-Json
+        if ($clientProcess.ExitCode -ne 1 -or $response.error.code -ne "TIMEOUT" -or
+            $response.elapsed_ms -lt 300 -or $response.elapsed_ms -ge 1200) {
+            throw "pm wait exit code $($clientProcess.ExitCode), output: $output"
+        }
+    } finally {
+        if ($started -and -not $clientProcess.HasExited) { $clientProcess.Kill() }
+        $clientProcess.Dispose()
+        $pipe.Dispose()
+        $env:PM_TINY_PIPE_NAME = $previous
+    }
+}
+
 function Run-CoreScenarios {
+    Run-WaitDeadlineScenario
+    Run-EventPersistenceFailureScenario
     Run-InvalidSddlScenario
     Run-DefaultSddlScenario
     Run-ConnectionFailureScenario
@@ -1581,6 +1747,7 @@ function Run-CoreScenarios {
     Run-WaitingStartLogScenario
     Run-LogHistoryAndRestartGenerationScenario
     Run-SdkScenario
+    Run-MemoryBreachScenario
     Run-StartTimeoutScenario
     Run-UnsupportedScenario
     Run-ProcessTreeCase "graceful" 3
@@ -1610,6 +1777,8 @@ try {
         Run-DynamicDependencyDeleteScenario
     } elseif ($Scenario -eq "concurrent-controls") {
         Run-ConcurrentControlScenario
+    } elseif ($Scenario -eq "memory-breach") {
+        Run-MemoryBreachScenario
     } elseif ($Scenario -eq "core") {
         Run-CoreScenarios
     } elseif ($Scenario -eq "all") {

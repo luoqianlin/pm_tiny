@@ -1,4 +1,7 @@
 #include "daemon_info_renderer.h"
+#include "lifecycle_event.h"
+#include "process_list.h"
+#include "runtime_snapshot.h"
 
 #include <nlohmann/json.hpp>
 
@@ -44,7 +47,7 @@ void row(std::ostringstream &out, const daemon_info_snapshot &s,
 std::string render_daemon_info(const daemon_info_snapshot &s, bool as_json) {
     if (as_json) {
         json root;
-        root["schema_version"] = daemon_info_schema_version;
+        root["schema_version"] = s.schema_version;
         root["identity"] = {{"version", s.version}, {"protocol_version", s.protocol_version},
                             {"platform", daemon_info_platform_name(s.platform)},
                             {"pid", s.pid}, {"uptime_ms", s.uptime_ms}};
@@ -54,6 +57,10 @@ std::string render_daemon_info(const daemon_info_snapshot &s, bool as_json) {
                            {"persistence_active", s.persistence_active},
                            {"file_config_count", s.file_config_count},
                            {"runtime_definition_count", s.runtime_definition_count}};
+        root["events_persistence"] = {
+            {"degraded", s.events_persistence_degraded},
+            {"last_error", s.events_persistence_error},
+            {"failure_count", s.events_persistence_failure_count}};
         root["config"] = {
             {"config_file", sourced(s, "config_file", s.config_file)},
             {"config_loaded", s.config_loaded},
@@ -96,7 +103,8 @@ std::string render_daemon_info(const daemon_info_snapshot &s, bool as_json) {
         root["capabilities"] = {
             {"dynamic_create", s.dynamic_create}, {"pty", s.pty}, {"switch_user", s.switch_user},
             {"oom_adjust", s.oom_adjust}, {"failure_action", s.failure_action},
-            {"service_mode", s.service_mode}, {"process_tree_backends", s.process_tree_backends}};
+            {"service_mode", s.service_mode}, {"event_cursor", s.event_cursor},
+            {"process_tree_backends", s.process_tree_backends}};
         return root.dump(2) + "\n";
     }
 
@@ -113,7 +121,10 @@ std::string render_daemon_info(const daemon_info_snapshot &s, bool as_json) {
         << "  control_event_loop: single_threaded\n"
         << "  persistence_active: " << bool_text(s.persistence_active) << '\n'
         << "  definitions: file=" << s.file_config_count << ", runtime=" << s.runtime_definition_count << "\n\n"
-        << "Configuration\n"
+        << "Events persistence\n  events_persistence_degraded: " << bool_text(s.events_persistence_degraded)
+        << "\n  failure_count: " << s.events_persistence_failure_count
+        << "\n  last_error: " << (s.events_persistence_error.empty() ? "-" : s.events_persistence_error)
+        << "\n\nConfiguration\n"
         << "  " << std::left << std::setw(30) << "field" << " | value | source\n";
     row(out, s, "config_file", s.config_file);
     row(out, s, "home_dir", s.home_dir); row(out, s, "pid_file", s.pid_file);
@@ -149,8 +160,31 @@ std::string render_daemon_info(const daemon_info_snapshot &s, bool as_json) {
         << "  oom_adjust: " << bool_text(s.oom_adjust) << '\n'
         << "  failure_action: " << bool_text(s.failure_action) << '\n'
         << "  service_mode: " << bool_text(s.service_mode) << '\n'
+        << "  event_cursor: " << bool_text(s.event_cursor) << '\n'
         << "  process_tree_backends: " << joined(s.process_tree_backends) << '\n';
     return out.str();
+}
+
+std::string render_daemon_capabilities(const daemon_info_snapshot &s) {
+    json root = {
+        {"schema_version", 1},
+        {"identity", {{"protocol_version", s.protocol_version},
+                       {"platform", daemon_info_platform_name(s.platform)}}},
+        {"daemon_info_schema", s.schema_version},
+        {"process_list_schema", process_list_schema_version},
+        {"inspect_schema", inspect_schema_version},
+        {"commands", {"list", "status", "graph", "wait", "events", "info", "capabilities",
+                       "inspect", "log", "start", "stop", "restart", "delete", "reload",
+                       "save", "quit", "version"}},
+        {"features", {{"dynamic_create", s.dynamic_create}, {"pty", s.pty},
+                       {"switch_user", s.switch_user}, {"oom_adjust", s.oom_adjust},
+                       {"failure_action", s.failure_action}, {"service_mode", s.service_mode},
+                       {"event_cursor", s.event_cursor}, {"wait", true}}},
+        {"limits", {{"event_ring", lifecycle_event_log::default_capacity},
+                    {"recent_exits_per_process", crash_history_capacity}}}
+    };
+    root["features"]["process_tree_backends"] = s.process_tree_backends;
+    return root.dump(2) + "\n";
 }
 
 } } // namespace pm_tiny::cli

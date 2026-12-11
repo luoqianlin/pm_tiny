@@ -34,6 +34,7 @@ pm_tiny::daemon_info_snapshot fixture() {
     s.log_level = "debug"; s.log_max_size_kb = 4096; s.log_archive_count = 3;
     s.log_sink = pm_tiny::daemon_log_sink::file; s.pty = true; s.switch_user = true;
     s.oom_adjust = true; s.failure_action = true; s.process_tree_backends = {"cgroup_v2", "process_group"};
+    s.event_cursor = true;
     s.sources["home_dir"] = pm_tiny::daemon_config_source::environment;
     return s;
 }
@@ -46,12 +47,41 @@ int main() {
         pm_tiny::append_daemon_info(frame, input);
         pm_tiny::iframe_stream stream(frame);
         const auto output = pm_tiny::read_daemon_info(stream);
-        expect(output.version == "3.2.0" && output.allowed_uids.size() == 2, "round trip failed");
+        expect(output.version == "3.2.0" && output.allowed_uids.size() == 2 && output.event_cursor,
+               "round trip failed");
         expect(output.sources.at("home_dir") == pm_tiny::daemon_config_source::environment,
                "source round trip failed");
+        input.events_persistence_degraded = true;
+        input.events_persistence_error = "disk full";
+        input.events_persistence_failure_count = 3;
+        pm_tiny::frame_t event_frame;
+        pm_tiny::append_daemon_info(event_frame, input);
+        pm_tiny::iframe_stream event_stream(event_frame);
+        const auto event_output = pm_tiny::read_daemon_info(event_stream);
+        expect(event_output.events_persistence_degraded &&
+               event_output.events_persistence_error == "disk full" &&
+               event_output.events_persistence_failure_count == 3,
+               "event persistence status round trip failed");
+        const auto event_json = nlohmann::json::parse(pm_tiny::cli::render_daemon_info(event_output, true));
+        expect(event_json.at("events_persistence").at("degraded") == true &&
+               event_json.at("events_persistence").at("last_error") == "disk full" &&
+               event_json.at("events_persistence").at("failure_count") == 3,
+               "JSON event persistence health missing");
+        const auto capabilities = nlohmann::json::parse(
+            pm_tiny::cli::render_daemon_capabilities(event_output));
+        expect(capabilities.at("features").at("event_cursor") == true,
+               "capabilities should reflect daemon event cursor support");
+        auto schema2_snapshot = event_output;
+        schema2_snapshot.event_cursor = false;
+        const auto legacy_capabilities = nlohmann::json::parse(
+            pm_tiny::cli::render_daemon_capabilities(schema2_snapshot));
+        expect(legacy_capabilities.at("features").at("event_cursor") == false,
+               "capabilities should not claim unsupported daemon event cursor support");
 
         const auto json = nlohmann::json::parse(pm_tiny::cli::render_daemon_info(output, true));
-        expect(json.at("schema_version") == 1, "JSON schema missing");
+        expect(json.at("schema_version") == 3, "JSON schema missing");
+        expect(json.at("capabilities").at("event_cursor") == true,
+               "daemon event cursor capability missing");
         expect(json.at("identity").at("pid").is_number_integer(), "PID lost numeric type");
         expect(json.at("ipc").at("allowed_uids").at("value").is_array(), "UIDs lost array type");
         expect(json.at("config").at("home_dir").at("source") == "environment", "JSON source missing");
@@ -59,15 +89,30 @@ int main() {
         expect(text.find("Configuration") != std::string::npos && text.find("field") != std::string::npos,
                "text groups missing");
         expect(text.find("log_degraded:") != std::string::npos &&
+               text.find("events_persistence_degraded:") != std::string::npos &&
                text.find("process_tree_degraded:") != std::string::npos,
                "text degraded fields should be unambiguous");
         expect(text.find("\n  degraded:") == std::string::npos,
                "text should not expose ambiguous degraded fields");
 
         auto invalid_schema = frame;
-        invalid_schema[3] = 2;
+        invalid_schema[3] = 1;
         expect_decode_error([&]() { pm_tiny::iframe_stream s(invalid_schema); (void)pm_tiny::read_daemon_info(s); },
                               "unknown schema accepted");
+        auto schema2 = frame;
+        schema2.resize(schema2.size() - 1);
+        schema2[3] = 2;
+        pm_tiny::iframe_stream schema2_stream(schema2);
+        const auto legacy_output = pm_tiny::read_daemon_info(schema2_stream);
+        expect(!legacy_output.event_cursor, "schema 2 daemon should not claim event cursor support");
+        const auto legacy_info = nlohmann::json::parse(
+            pm_tiny::cli::render_daemon_info(legacy_output, true));
+        const auto legacy_capabilities_json = nlohmann::json::parse(
+            pm_tiny::cli::render_daemon_capabilities(legacy_output));
+        expect(legacy_info.at("schema_version") == 2 &&
+               legacy_capabilities_json.at("daemon_info_schema") == 2 &&
+               legacy_capabilities_json.at("features").at("event_cursor") == false,
+               "old daemon schema and feature support should remain accurate");
         auto invalid_enum = frame;
         const std::size_t platform_offset = 4U + 4U + input.version.size() + 4U;
         invalid_enum[platform_offset] = 9;

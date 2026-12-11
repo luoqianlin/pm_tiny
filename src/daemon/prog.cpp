@@ -38,7 +38,7 @@ namespace pm_tiny {
     }
 
     void prog_info_t::close_logfds() {
-        for (auto &writer : log_writers) writer.reset();
+        if (log_writer) log_writer->finish();
     }
 
     void prog_info_t::set_state(int s) {
@@ -64,8 +64,10 @@ namespace pm_tiny {
         if (!sessions.empty()) {
             auto frames = str_to_frames(msg_type, msg_content);
             for (std::size_t i = 0; i < frames.size(); ++i) {
-                for (auto *session : sessions)
+                for (auto it = sessions.begin(); it != sessions.end();) {
+                    auto *session = *it++;
                     session->write_stream_frame(frames[i], 0, i + 1 < frames.size());
+                }
             }
         }
         detach_sessions();
@@ -78,7 +80,8 @@ namespace pm_tiny {
     void prog_info_t::close_fds(const CloseableFd& lmkd) {
         for (int i = 0; i < 2; i++) {
             if (this->rpipefd[i] != -1) {
-                read_pipe(i, 1);
+                // Drain the kernel buffer up to a fixed limit even if descendants still write.
+                read_pipe(i, 4 * live_log_chunk_limit);
             }
         }
         if (this->instance.pid != -1 && lmkd) {
@@ -96,125 +99,56 @@ namespace pm_tiny {
 
     void prog_info_t::init_prog_log() {
         log_tail.clear();
-        log_health.reset();
-        residual_log = "";
-        const int writer_count = log_mode == log_mode_t::combined ? 1 : 2;
-        for (int i = 0; i < writer_count; i++) {
-            if (this->logfile[i].empty())continue;
-            log_writers[i].reset(new rotating_log_writer(
-                logfile[i], static_cast<std::size_t>(log_max_size_kb) * 1024U, log_archive_count));
-            std::string error;
-            if (!log_writers[i]->open(error)) {
-                log_health.record_failure(time::gettime_monotonic_ms(), 0, error);
-                PM_TINY_DLOG_ERROR("program %s log degraded: %s", name.c_str(), error.c_str());
-                log_writers[i].reset();
-            }
-        }
+        residual_log.clear();
+        const auto count = log_mode == log_mode_t::combined ? 1 : 2;
+        log_writer = std::make_unique<async_file_log>(
+            std::vector<std::string>(logfile, logfile + count),
+            static_cast<std::size_t>(log_max_size_kb) * 1024U, log_archive_count);
+        log_writer->open();
     }
 
     void prog_info_t::redirect_output_log(int i, std::string text) {
-        const int writer_index = log_mode == log_mode_t::combined ? 0 : i;
-        const auto now = time::gettime_monotonic_ms();
-        if (!log_writers[writer_index] && (!log_health.degraded || log_health.retry_ready(now))) {
-            log_writers[writer_index].reset(new rotating_log_writer(
-                logfile[writer_index], static_cast<std::size_t>(log_max_size_kb) * 1024U,
-                log_archive_count));
-            std::string open_error;
-            if (!log_writers[writer_index]->open(open_error)) {
-                log_writers[writer_index].reset();
-                log_health.record_failure(now, text.size(), open_error);
-                return;
-            }
-            const int writer_count = log_mode == log_mode_t::combined ? 1 : 2;
-            for (int i = 0; i < writer_count; ++i) {
-                if (log_writers[i]) continue;
-                log_writers[i].reset(new rotating_log_writer(
-                    logfile[i], static_cast<std::size_t>(log_max_size_kb) * 1024U,
-                    log_archive_count));
-                std::string sibling_error;
-                if (!log_writers[i]->open(sibling_error)) {
-                    log_writers[i].reset();
-                    log_health.record_failure(now, 0, sibling_error);
-                }
-            }
-            bool all_writers_open = true;
-            for (int i = 0; i < writer_count; ++i)
-                all_writers_open = all_writers_open && !!log_writers[i];
-            if (log_health.degraded && all_writers_open) {
-                PM_TINY_DLOG_INFO("program %s log recovered", name.c_str());
-                log_health.record_recovery();
-            }
-        }
-        if (!log_writers[writer_index]) {
-            log_health.dropped_bytes += text.size();
-            return;
-        }
-        std::string error;
-        if (!log_writers[writer_index]->append(text.data(), text.size(), error)) {
-            log_writers[writer_index].reset();
-            const bool changed = !log_health.degraded || log_health.last_error != error;
-            log_health.record_failure(now, text.size(), error);
-            if (changed) PM_TINY_DLOG_ERROR("program %s log degraded: %s", name.c_str(), error.c_str());
-        }
+        if (log_writer) log_writer->append(log_mode == log_mode_t::combined ? 0 : i, std::move(text));
     }
 
     std::string prog_info_t::remove_ANSI_escape_code(const std::string &text) {
         std::string output_text = this->residual_log + text;
         auto pair = mgr::utils::remove_ANSI_escape_code(output_text);
+        // Bound carry-over even when an escape sequence never terminates.
+        if (pair.second.size() > live_log_chunk_limit) {
+            pair.first += pair.second;
+            pair.second.clear();
+        }
         this->residual_log = pair.second;
         auto pure_text = pair.first;
         return pure_text;
     }
 
-    void prog_info_t::read_pipe(int i, int killed) {
-        int nread;
-        int rc;
+    void prog_info_t::read_pipe(int i, std::size_t budget) {
         char buffer[4096];
         int &fd = this->rpipefd[i];
-        do {
-            ioctl(fd, FIONREAD, &nread);
-            if (nread == 0) {
-                close(fd);
-                PM_TINY_DLOG_DEBUG("pid:%d pipe fd %d closed\n",
-                                    this->instance.last_pid, fd);
-                fd = -1;
-                break;
-            } else {
-                std::string msg_content;
-                int msg_type = 1;
-                int remaining_bytes = std::min(nread, 64 * 1024);
-                do {
-                    int max_nread;
-                    max_nread = std::min(remaining_bytes, (int) sizeof(buffer));
-                    assert(max_nread <= static_cast<int>(sizeof(buffer)));
-                    rc = (int) pm_tiny::safe_read(fd, buffer, max_nread);
-                    if (rc > 0) {
-                        std::string output_text(buffer, rc);
-                        std::string pure_text;
-                        if (this->use_pty) {
-                            pure_text = remove_ANSI_escape_code(output_text);
-                        } else {
-                            pure_text = output_text;
-                        }
-                        redirect_output_log(i, pure_text);
-                        if (this->use_pty) {
-                            msg_content += output_text;
-                        } else {
-                            msg_content += pure_text;
-                        }
-                        remaining_bytes -= rc;
-                    } else if ((rc == -1 && errno != EINTR)) {
-                        PM_TINY_DLOG_ERROR_ERRNO("name:%s pid:%d fdin:%d fdout:%d read",
-                                                 this->name.c_str(), this->instance.pid, fd, -1);
-                        break;
-                    }
-                } while (remaining_bytes > 0);
-
-                if (!msg_content.empty()) {
-                    this->write_msg_to_sessions(msg_type, msg_content);
+        while (fd >= 0 && budget > 0) {
+            std::string output;
+            const auto chunk_limit = std::min(budget, live_log_chunk_limit);
+            while (output.size() < chunk_limit) {
+                const auto count = safe_read(fd, buffer, std::min(sizeof(buffer), chunk_limit - output.size()));
+                if (count > 0) {
+                    output.append(buffer, static_cast<std::size_t>(count));
+                    continue;
                 }
+                if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+                if (count < 0 && !(use_pty && errno == EIO))
+                    PM_TINY_DLOG_ERROR_ERRNO("read log for %s", name.c_str());
+                f_close(fd);
+                break;
             }
-        } while (killed);
+            if (!output.empty()) {
+                redirect_output_log(i, use_pty ? remove_ANSI_escape_code(output) : output);
+                write_live_log_to_sessions(output);
+            }
+            if (output.size() < chunk_limit) break;
+            budget -= output.size();
+        }
     }
 
     void prog_info_t::write_cache_log_to_session(session_t *session) {
@@ -227,25 +161,26 @@ namespace pm_tiny {
         }
     }
 
-    void prog_info_t::write_msg_to_sessions(int msg_type, const std::string &msg_content) {
+    void prog_info_t::write_live_log_to_sessions(const std::string &msg_content) {
         log_tail.append(msg_content.data(), msg_content.size());
-        if (!this->sessions.empty()) {
-            auto frames = str_to_frames(msg_type, msg_content);
-            for (std::size_t i = 0; i < frames.size(); ++i) {
-                for (auto &session: sessions) {
-                    session->write_stream_frame(frames[i], 0, msg_type != 0 || i + 1 < frames.size());
-                }
-            }
+        if (sessions.empty()) return;
+        const auto frames = str_to_frames(1, msg_content);
+        for (auto it = sessions.begin(); it != sessions.end();) {
+            // A failed write can remove the current subscriber.
+            auto *session = *it++;
+            session->write_live_log(frames.front());
         }
     }
 
     bool prog_info_t::remove_session(session_t *session) {
-        sessions.erase(std::remove(sessions.begin(), sessions.end(), session),
-                       sessions.end());
+        sessions.remove(session);
         return true;
     }
 
     void prog_info_t::add_session(session_t *session) {
+        auto *previous = session->get_prog();
+        if (previous == this) return;
+        if (previous) previous->remove_session(session);
         this->sessions.emplace_back(session);
         session->set_prog(this);
     }

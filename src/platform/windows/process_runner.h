@@ -9,11 +9,16 @@
 #include <vector>
 
 #include "program_log.h"
-#include "rotating_log_writer.h"
+#include "async_file_log.h"
 #include "win_config_loader.h"
 #include "restart_policy.h"
 #include "dependency_graph.h"
 #include "termination_job.h"
+#include "lifecycle_event.h"
+#include "memory_monitor.h"
+#include "runtime_snapshot.h"
+
+#include <deque>
 
 namespace pm_tiny {
 namespace win {
@@ -33,12 +38,12 @@ struct ProcessHandle {
     HANDLE job = nullptr;
 
     HANDLE pipe_read[2]{nullptr, nullptr};
-    std::unique_ptr<rotating_log_writer> log_writers[2];
+    std::unique_ptr<async_file_log> log_writer;
     bounded_log_tail log_tail;
-    log_sink_health log_health;
     std::vector<std::string> log_paths;
     bool log_pipe_eof[2]{false, false};
     unsigned long long watched_log_generation[2]{0, 0};
+    unsigned long long log_drain_due_ms = 0;
     bool disable_restart = false;
     bool ready = false;
     unsigned long long launch_time_ms = 0;
@@ -60,6 +65,8 @@ struct ProcessHandle {
     unsigned long long restart_due_ms = 0;
     restart_policy_state restart_state;
     std::string config_source = "file";
+    memory_monitor_state memory_state;
+    std::deque<crash_record> crash_history;
 
     ProcessHandle() = default;
     ~ProcessHandle();
@@ -78,6 +85,8 @@ struct RuntimeControlState {
     dependency_runtime dependencies;
     bool reload_pending = false;
     std::vector<ProgramConfig> reload_programs;
+    lifecycle_event_log events;
+    std::unique_ptr<async_file_log> events_writer;
 };
 
 bool rebuild_dependencies(RuntimeControlState &state,

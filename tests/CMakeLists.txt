@@ -90,6 +90,8 @@ add_executable(program_log_test unit/program_log_test.cpp)
 target_link_libraries(program_log_test pm_tiny_logging)
 add_executable(daemon_log_test unit/daemon_log_test.cpp)
 target_link_libraries(daemon_log_test pm_tiny_logging Threads::Threads)
+add_executable(async_file_log_test unit/async_file_log_test.cpp)
+target_link_libraries(async_file_log_test pm_tiny_logging Threads::Threads)
 add_executable(daemon_info_test unit/daemon_info_test.cpp)
 target_link_libraries(daemon_info_test pm_tiny_cli_output)
 add_executable(process_list_test unit/process_list_test.cpp)
@@ -114,6 +116,10 @@ add_executable(control_command_test unit/control_command_test.cpp)
 target_link_libraries(control_command_test pm_tiny_control_command)
 add_executable(restart_policy_test unit/restart_policy_test.cpp)
 target_link_libraries(restart_policy_test pm_tiny_restart_policy)
+add_executable(memory_monitor_test unit/memory_monitor_test.cpp)
+target_link_libraries(memory_monitor_test pm_tiny_runtime)
+add_executable(lifecycle_event_test unit/lifecycle_event_test.cpp)
+target_link_libraries(lifecycle_event_test pm_tiny_runtime)
 
 add_executable(process_tree_fixture fixtures/process_tree_fixture.cpp)
 add_executable(posix_runtime_fixture fixtures/posix_runtime_fixture.cpp)
@@ -169,6 +175,7 @@ set(PM_TINY_AUTOMATED_TESTS
         protocol_v3_test
         program_log_test
         daemon_log_test
+        async_file_log_test
         daemon_info_test
         process_list_test
         process_list_renderer_test
@@ -181,6 +188,8 @@ set(PM_TINY_AUTOMATED_TESTS
         dependency_graph_test
         control_command_test
         restart_policy_test
+        memory_monitor_test
+        lifecycle_event_test
         process_tree_controller_test
         cgroup_v2_backend_test
         process_reaper_test
@@ -206,6 +215,12 @@ endif ()
 set_tests_properties(protocol_integration PROPERTIES
         TIMEOUT 90
         LABELS "integration;linux;protocol")
+add_test(NAME cwd_persistence_integration
+        COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/integration/linux/cwd_persistence_integration.sh)
+set_tests_properties(cwd_persistence_integration PROPERTIES
+        ENVIRONMENT "PM_TINY_TEST_BIN=${CMAKE_BINARY_DIR}"
+        TIMEOUT 30
+        LABELS "integration;linux;persistence")
 add_test(NAME lifecycle_transition_integration
         COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/integration/linux/lifecycle_transition_integration.sh)
 set_tests_properties(lifecycle_transition_integration PROPERTIES
@@ -255,6 +270,12 @@ set_tests_properties(failure_action_integration PROPERTIES
         ENVIRONMENT "PM_TINY_TEST_BIN=${CMAKE_BINARY_DIR}"
         TIMEOUT 30
         LABELS "integration;linux;restart;dependency")
+add_test(NAME memory_breach_integration
+        COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/integration/linux/memory_breach_integration.sh)
+set_tests_properties(memory_breach_integration PROPERTIES
+        ENVIRONMENT "PM_TINY_TEST_BIN=${CMAKE_BINARY_DIR}"
+        TIMEOUT 45
+        LABELS "integration;linux;memory;restart")
 add_test(NAME dependency_integration
         COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/integration/linux/dependency_integration.sh)
 set_tests_properties(dependency_integration PROPERTIES

@@ -3,6 +3,8 @@
 
 #include "prog_cfg.h"
 
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -13,6 +15,12 @@ namespace pm_tiny {
 class iframe_stream;
 
 constexpr std::uint32_t protocol_v3_max_payload = 4u * 1024u * 1024u;
+constexpr std::size_t protocol_v3_header_size = 16;
+constexpr std::size_t control_send_queue_limit = protocol_v3_max_payload + protocol_v3_header_size;
+constexpr char control_response_too_large[] = "Response exceeds the 4 MiB protocol limit";
+constexpr std::size_t max_control_sessions = 256;
+constexpr auto control_request_timeout = std::chrono::seconds(5);
+constexpr auto control_write_stall_timeout = std::chrono::seconds(30);
 constexpr std::uint8_t protocol_v3_version = 3;
 
 enum protocol_v3_flags : std::uint8_t {

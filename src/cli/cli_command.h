@@ -24,10 +24,13 @@ enum class command_kind {
     save,
     log,
     inspect,
+    events,
     reload,
     quit,
     version,
     info,
+    capabilities,
+    wait,
 };
 
 struct start_command_options {
@@ -58,6 +61,10 @@ struct start_command_options {
     int restart_window_ms = 60000;
     int restart_max_attempts = 10;
     int restart_reset_after_ms = 60000;
+    int memory_limit_kb = 0;
+    int memory_threshold_kb = 0;
+    int memory_threshold_samples = 3;
+    int memory_check_interval_s = 10;
 };
 
 struct parsed_command {
@@ -70,6 +77,18 @@ struct parsed_command {
     dependency_graph_render_options graph_options;
     start_command_options start;
     bool info_json = false;
+    std::string events_name;
+    int events_limit = 100;
+    bool events_json = false;
+    bool events_cursor = false;
+    std::uint64_t events_after = 0;
+    bool events_after_set = false;
+    std::string wait_state = "online";
+    std::int32_t wait_timeout_ms = 30000;
+    std::int32_t wait_interval_ms = 100;
+    std::uint64_t wait_generation = 0;
+    bool wait_generation_set = false;
+    bool wait_json = false;
 };
 
 struct command_parse_result {

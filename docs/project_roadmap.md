@@ -67,8 +67,8 @@ GitHub Star、语言和功能数量只用于了解项目生态，不作为 PM_Ti
 - 增加可选 exec、TCP、HTTP 健康检查；仅在配置启用时创建相关任务，不在核心中常驻 HTTP 服务。
 - 依赖条件扩展为 `started`、`ready`、`healthy`，明确依赖失效后等待、停止和恢复策略。
 - 将 reload 改为配置差异驱动：只停止和重启受影响进程，并按依赖图传播必要变更。
-- 增加有界生命周期事件流，提供 JSON CLI 消费方式，覆盖启动、退出、超时、重启、降级和配置变更。
-- 提供可选资源限制：Linux/Android 复用 cgroup，Windows 复用 Job Object，支持 CPU、内存和进程数限制及能力报告。
+- 已增加有界生命周期事件流和 `pm events` JSON CLI，覆盖启动、退出、停止、删除、超时、重启和内存处置事件。
+- 已提供内存资源限制与监控：Linux/Android 复用 cgroup，Windows 复用 Job Object；CPU 和进程数限制仍属于后续方向。
 
 进入下一阶段前必须满足：
 

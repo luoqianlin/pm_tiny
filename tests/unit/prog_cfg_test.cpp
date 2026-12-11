@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 #include <fstream>
+#include <iterator>
 #include <sstream>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -93,9 +94,11 @@ void test_save_load_round_trip() {
     const std::string base = "/tmp/pm_tiny_prog_cfg_test_" + std::to_string(static_cast<long long>(getpid()));
     const std::string cfg_path = base + ".yaml";
     const std::string env_dir = base + ".env";
+    const std::string cwd_dir = base + " cwd";
     mkdir(env_dir.c_str(), 0700);
+    mkdir(cwd_dir.c_str(), 0700);
     auto first = make_cfg("roundtrip");
-    first.cwd = "/opt/pm tiny";
+    first.cwd = cwd_dir;
     first.executable = "/usr/bin/demo";
     first.args = {"--flag", "value with space", ""};
     first.kill_timeout_s = 9;
@@ -119,6 +122,10 @@ void test_save_load_round_trip() {
     first.restart_window_ms = 45000;
     first.restart_max_attempts = 6;
     first.restart_reset_after_ms = 90000;
+    first.memory_limit_kb = 262144;
+    first.memory_threshold_kb = 200000;
+    first.memory_threshold_samples = 5;
+    first.memory_check_interval_s = 15;
     expect(pm_tiny::save_prog_cfg({first}, cfg_path, env_dir) == 0, "roundtrip save failed");
     auto loaded = pm_tiny::load_prog_cfg(cfg_path, env_dir);
     expect(loaded.success && loaded.programs.size() == 1, "roundtrip entry count mismatch");
@@ -145,12 +152,56 @@ void test_save_load_round_trip() {
            second.restart_max_attempts == first.restart_max_attempts &&
            second.restart_reset_after_ms == first.restart_reset_after_ms,
            "roundtrip restart policy mismatch");
+    expect(second.memory_limit_kb == first.memory_limit_kb &&
+           second.memory_threshold_kb == first.memory_threshold_kb &&
+           second.memory_threshold_samples == first.memory_threshold_samples &&
+           second.memory_check_interval_s == first.memory_check_interval_s,
+           "roundtrip memory fields mismatch");
     auto envs = pm_tiny::load_app_environ("roundtrip", env_dir);
     expect(envs == first.envs, "roundtrip environment file mismatch");
     expect(pm_tiny::save_prog_cfg({}, cfg_path, env_dir) == 0, "empty transactional save failed");
     const auto empty = pm_tiny::load_prog_cfg(cfg_path, env_dir);
     expect(empty.success && empty.programs.empty(), "empty config did not persist");
     expect(access((env_dir + "/roundtrip.yaml").c_str(), F_OK) != 0, "stale environment file survived save");
+    unlink(cfg_path.c_str());
+    rmdir(env_dir.c_str());
+    rmdir(cwd_dir.c_str());
+}
+
+void test_invalid_working_directory_rejects_save() {
+    const std::string base = "/tmp/pm_tiny_prog_cfg_invalid_cwd_" +
+                             std::to_string(static_cast<long long>(getpid()));
+    const std::string cfg_path = base + ".yaml";
+    const std::string env_dir = base + ".env";
+    mkdir(env_dir.c_str(), 0700);
+    auto valid = make_cfg("stable");
+    expect(pm_tiny::save_prog_cfg({valid}, cfg_path, env_dir) == 0, "baseline save failed");
+    std::ifstream before(cfg_path);
+    const std::string baseline((std::istreambuf_iterator<char>(before)), std::istreambuf_iterator<char>());
+
+    auto missing = valid;
+    missing.name = "missing-cwd";
+    missing.cwd = base + "/missing";
+    std::string error;
+    expect(pm_tiny::save_prog_cfg({missing}, cfg_path, env_dir, error) != 0,
+           "missing cwd save should fail");
+    expect(error.find("working directory does not exist") != std::string::npos,
+           "missing cwd error should identify the working directory");
+    std::ifstream after_missing(cfg_path);
+    expect(std::string((std::istreambuf_iterator<char>(after_missing)), std::istreambuf_iterator<char>()) == baseline,
+           "missing cwd save must preserve the previous config");
+
+    const std::string file_path = base + ".file";
+    { std::ofstream file(file_path); file << "not a directory"; }
+    auto file_cwd = valid;
+    file_cwd.name = "file-cwd";
+    file_cwd.cwd = file_path;
+    expect(pm_tiny::save_prog_cfg({file_cwd}, cfg_path, env_dir, error) != 0,
+           "file cwd save should fail");
+    expect(error.find("working directory is not a directory") != std::string::npos,
+           "file cwd error should identify the directory type");
+
+    unlink(file_path.c_str());
     unlink(cfg_path.c_str());
     rmdir(env_dir.c_str());
 }
@@ -445,6 +496,7 @@ int main() {
     test_missing_dependency_rejected();
     test_cycle_detection();
     test_save_load_round_trip();
+    test_invalid_working_directory_rejects_save();
     test_missing_and_contentless_configs_are_empty();
     test_yaml_parser_regressions();
     test_environment_stage_failure_preserves_config();

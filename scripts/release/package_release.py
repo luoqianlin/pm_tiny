@@ -210,7 +210,30 @@ def copy_release_tree(repo, binary_dir, stage, entry):
         shutil.copy2(str(source), str(destination))
 
 
-def write_metadata(stage, version, platform, source_commit, toolchain, entry):
+def read_build_environment(binary_dir, entry):
+    path = binary_dir / "toolchain.txt"
+    if not path.is_file():
+        fail("release binary directory is missing toolchain.txt: {}".format(path))
+    values = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        if "=" not in line:
+            fail("invalid toolchain metadata line: {}".format(line))
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if not key or key in values:
+            fail("invalid or duplicate toolchain metadata key: {}".format(key))
+        values[key] = value.strip()
+    if not values:
+        fail("toolchain.txt is empty: {}".format(path))
+    missing = set(entry.get("build_environment_keys", [])) - set(values)
+    if missing:
+        fail("toolchain metadata is missing keys: {}".format(", ".join(sorted(missing))))
+    return values
+
+
+def write_metadata(stage, version, platform, source_commit, toolchain, entry, build_environment):
     document = {
         "schema_version": 1,
         "project": "pm-tiny",
@@ -220,6 +243,7 @@ def write_metadata(stage, version, platform, source_commit, toolchain, entry):
         "architecture": entry["architecture"],
         "build_type": "Release",
         "toolchain": toolchain,
+        "build_environment": build_environment,
         "compatibility": entry.get("compatibility", {}),
         "android_api": entry.get("android_api"),
         "android_ndk": entry.get("ndk_version"),
@@ -321,6 +345,7 @@ def package(args):
     commit = git_commit(repo, args.source_commit)
     binary_dir = args.binary_dir.resolve()
     validate_binaries(args.platform, binary_dir, version, entry)
+    build_environment = read_build_environment(binary_dir, entry)
     output = args.output_dir.resolve()
     output.mkdir(parents=True, exist_ok=True)
     stage_parent = output / "stage"
@@ -330,7 +355,7 @@ def package(args):
         shutil.rmtree(str(stage))
     stage.mkdir()
     copy_release_tree(repo, binary_dir, stage, entry)
-    write_metadata(stage, version, args.platform, commit, args.toolchain, entry)
+    write_metadata(stage, version, args.platform, commit, args.toolchain, entry, build_environment)
     archive = output / artifact_name(version, args.platform, entry["archive"])
     temporary = archive.with_name(archive.name + ".tmp")
     if temporary.exists():

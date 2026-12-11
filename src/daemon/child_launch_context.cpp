@@ -1,6 +1,7 @@
 #include "child_launch_context.h"
 
 #include <cerrno>
+#include <fcntl.h>
 #include <unistd.h>
 
 namespace pm_tiny {
@@ -15,13 +16,16 @@ static void close_fd(int &fd) {
 int child_launch_context::prepare(bool pty_mode) {
     use_pty = pty_mode;
     if (!use_pty) {
-        if (pipe(stdout_pipe) == -1) return -1;
-        if (pipe(stderr_pipe) == -1) return -1;
+        if (pipe2(stdout_pipe, O_CLOEXEC) == -1) return -1;
+        if (pipe2(stderr_pipe, O_CLOEXEC) == -1) return -1;
     } else if (create_pty(&pty) != 0) {
         return -1;
     }
-    if (pipe(gate) == -1) return -1;
-    if (pipe(exec_status) == -1 || set_cloexec(exec_status[1]) == -1) return -1;
+    if (use_pty ? set_nonblock(pty.master_fd) == -1
+                : (set_nonblock(stdout_pipe[0]) == -1 || set_nonblock(stderr_pipe[0]) == -1)) return -1;
+    if (use_pty && set_cloexec(pty.master_fd) == -1) return -1;
+    if (pipe2(gate, O_CLOEXEC) == -1) return -1;
+    if (pipe2(exec_status, O_CLOEXEC) == -1) return -1;
     return 0;
 }
 

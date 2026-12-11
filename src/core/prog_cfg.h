@@ -38,6 +38,10 @@ struct prog_cfg_t {
     int restart_window_ms = 60000;
     int restart_max_attempts = 10;
     int restart_reset_after_ms = 60000;
+    int memory_limit_kb = 0;          // hard memory limit in KiB enforced via cgroup/Job Object; 0 disables
+    int memory_threshold_kb = 0;      // soft RSS threshold in KiB monitored by the daemon; 0 disables
+    int memory_threshold_samples = 3; // consecutive over-threshold samples required before acting
+    int memory_check_interval_s = 10; // RSS sampling interval in seconds
 };
 
 } // namespace pm_tiny

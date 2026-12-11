@@ -22,6 +22,10 @@ public:
     virtual int signal_pid(pid_t pid, int signo) = 0;
 };
 
+// Read the `oom_kill` counter from `<group>/memory.events`.
+// Returns -1 when the cgroup or the counter is unavailable.
+long long read_cgroup_oom_kill_count(const std::string &group);
+
 class posix_cgroup_fs final : public cgroup_fs {
 public:
     bool is_v2_available(const std::string &root) const override;

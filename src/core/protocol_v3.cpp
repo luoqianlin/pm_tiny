@@ -8,9 +8,9 @@
 
 namespace pm_tiny {
 namespace {
-constexpr std::size_t header_size = 16;
+constexpr std::size_t header_size = protocol_v3_header_size;
 constexpr char magic[] = {'P', 'M', 'T', '3'};
-constexpr std::int32_t prog_cfg_schema_version = 2;
+constexpr std::int32_t prog_cfg_schema_version = 3;
 constexpr std::int32_t start_schema_version = 2;
 constexpr std::int32_t max_start_items = 100000;
 
@@ -86,6 +86,10 @@ void append_prog_cfg(frame_t &frame, const prog_cfg_t &cfg) {
     fappend_value<std::int32_t>(frame, cfg.restart_window_ms);
     fappend_value<std::int32_t>(frame, cfg.restart_max_attempts);
     fappend_value<std::int32_t>(frame, cfg.restart_reset_after_ms);
+    fappend_value<std::int32_t>(frame, cfg.memory_limit_kb);
+    fappend_value<std::int32_t>(frame, cfg.memory_threshold_kb);
+    fappend_value<std::int32_t>(frame, cfg.memory_threshold_samples);
+    fappend_value<std::int32_t>(frame, cfg.memory_check_interval_s);
 }
 prog_cfg_t read_prog_cfg(iframe_stream &stream) {
     prog_cfg_t cfg;
@@ -114,6 +118,8 @@ prog_cfg_t read_prog_cfg(iframe_stream &stream) {
     cfg.log_mode = static_cast<log_mode_t>(log_mode);
     stream >> cfg.restart_delay_ms >> cfg.restart_max_delay_ms >> cfg.restart_window_ms
            >> cfg.restart_max_attempts >> cfg.restart_reset_after_ms;
+    stream >> cfg.memory_limit_kb >> cfg.memory_threshold_kb >> cfg.memory_threshold_samples
+           >> cfg.memory_check_interval_s;
     return cfg;
 }
 
@@ -128,6 +134,11 @@ void validate_start_config(const prog_cfg_t &cfg) {
     if (cfg.restart_delay_ms < 0 || cfg.restart_max_delay_ms < cfg.restart_delay_ms ||
         cfg.restart_window_ms < 1 || cfg.restart_max_attempts < 0 || cfg.restart_reset_after_ms < 0)
         throw protocol_error("invalid restart policy");
+    if (cfg.memory_limit_kb < 0 || cfg.memory_limit_kb > 1073741824 ||
+        cfg.memory_threshold_kb < 0 || cfg.memory_threshold_kb > 1073741824 ||
+        cfg.memory_threshold_samples < 1 || cfg.memory_threshold_samples > 1000 ||
+        cfg.memory_check_interval_s < 1 || cfg.memory_check_interval_s > 3600)
+        throw protocol_error("invalid memory monitoring configuration");
     if (cfg.log_max_size_kb < 1 || cfg.log_max_size_kb > 1048576 ||
         cfg.log_archive_count < 0 || cfg.log_archive_count > 100)
         throw protocol_error("invalid log rotation configuration");

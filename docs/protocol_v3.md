@@ -25,6 +25,9 @@ daemon 同时最多保留 256 个控制 session；达到上限的新连接会立
 | 16 | payload_len | payload | 二进制数据 |
 
 payload 最大 4 MiB。TCP/UDS 流可能产生半包或粘包，接收端必须按 `payload_len` 重组，不能依赖一次 `read()` 对应一帧。
+普通控制响应最多排队一个 4 MiB payload 加帧头。查询结果超出协议上限时返回普通错误响应。
+Linux、Android 和 Windows 各允许最多 256 个并发控制会话。连接建立后 5 秒内必须收到首条完整请求，
+后续请求从收到第一段开始也要在 5 秒内收齐。有待发送数据且连续 30 秒没有发送进展时关闭该会话。
 
 整数使用大端序；字符串使用 `u32 大端长度 + UTF-8 字节`。长度必须非负、未溢出且不超过最大 payload。
 
@@ -62,11 +65,13 @@ string message
 | `0x34` | reload |
 | `0x35` | quit |
 | `0x36` | daemon info |
+| `0x37` | 兼容旧客户端的 lifecycle events 查询 |
+| `0x38` | 带 `event_id` 游标的 lifecycle events 查询 |
 
 ### `0x36` daemon info
 
 `pm info`（Android 为 `pm2 info`）发送空 payload。成功响应在通用 `status_code` 和 `message`
-后附带 `daemon_info_schema_version = 1` 及公共 daemon 快照，覆盖身份、运行模式、健康状态、最终配置、
+后附带 `daemon_info_schema_version = 3` 及公共 daemon 快照，覆盖身份、运行模式、健康状态、最终配置、
 IPC、日志、进程树和能力。该命令只读，不返回受管程序环境变量，也不替代 `pm inspect <name>`。
 
 配置值的来源枚举为 `default`、`config_file`、`environment`、`command_line` 和 `derived`。
@@ -77,18 +82,29 @@ payload 均作为协议错误拒绝。
 `pm info --json` 的稳定顶层键为：
 
 ```text
-schema_version, identity, runtime, config, ipc, logging, process_tree, capabilities
+schema_version, identity, runtime, events_persistence, config, ipc, logging, process_tree, capabilities
 ```
 
 配置项以 `{value, source}` 表示，布尔、整数和数组保持原始 JSON 类型。旧 daemon 不认识 `0x36` 时
 返回未知命令错误，不提供兼容层。
+
+schema 2 在 runtime 的两个定义计数字段之后、配置路径字段之前增加
+`u8 events_persistence_degraded`、`string events_persistence_error`、
+`u64 events_persistence_failure_count`。JSON 的 `events_persistence` 对应
+`degraded`、`last_error` 和 `failure_count`。初次打开或后续写入 `events.jsonl` 失败均标记降级；
+写入成功后清除当前降级状态和错误，累计失败次数保留。内存事件环仍可查询。
+`runtime.persistence_active` 仅表示配置保存任务正在执行，与事件文件健康状态无关。
+
+schema 3 在配置来源映射之后追加 `u8 event_cursor`，只能为 0 或 1。读取 schema 2 的 daemon info 时，
+客户端将该能力视为不支持。JSON 的 daemon info `capabilities.event_cursor` 和 `pm capabilities --json` 的
+`features.event_cursor` 均由 daemon 报告，旧 daemon 会返回 `false`。
 
 ### `0x23` 进程列表
 
 `0x23` 成功响应在通用的 `status_code` 和 `message` 后附带以下结构：
 
 ```text
-i32 list_schema_version  // 当前为 5
+i32 list_schema_version  // 当前为 6
 i32 process_count
 repeat process_count times:
   i64 pid                // 不可用时为 -1
@@ -128,6 +144,9 @@ repeat process_count times:
   i64 log_retry_remaining_ms
   i32 log_path_count
   repeat log_path_count times: string log_path
+  i32 has_peak_rss                    // 只能为 0 或 1
+  i64 peak_rss_kib
+  i32 memory_breach_count             // 当前 generation 已触发的 breach 次数
 ```
 
 列表 schema 版本独立于帧协议版本。当前升级直接替换了旧的 `0x23` 字段布局和 Windows 文本响应，不提供兼容回退；部署时必须同步替换 daemon 与 CLI，新旧版本不能混用。
@@ -141,7 +160,7 @@ Linux/Android 和 Windows 使用相同的二进制 inspect 响应，不传输平
 通用 `status_code` 和 `message` 后附带：
 
 ```text
-i32 inspect_schema_version             // 当前为 2
+i32 inspect_schema_version             // 当前为 3
 prog_cfg                               // 与 start request 相同的公共配置字段
 i64 pid
 u64 generation
@@ -174,7 +193,18 @@ string log_last_error
 i64 log_retry_remaining_ms
 i32 log_path_count
 repeat log_path_count times: string log_path
+i32 has_peak_rss                       // 只能为 0 或 1
+i64 peak_rss_kib
+i32 memory_breach_count                 // 当前 generation 已触发的 breach 次数
+i32 memory_limit_enforced               // 只能为 0 或 1
+string memory_limit_degraded_reason
+i32 recent_exit_count
+repeat recent_exit_count times: crash_record
 ```
+
+`crash_record` 的字段顺序为：`i64 time_unix_ms`、`u64 generation`、`i32 reason`、`i32 code`、
+`i32 core_dumped`、`i64 uptime_ms`、`i32 restart_count`、`string annotation`。每个进程最多保留最近 8 条，
+inspect 响应中的记录按时间从旧到新编码，CLI 展示时可反向显示。
 
 availability 字段为 0 时，对应数值字段只是占位，不应解释为实际采样值。Windows 的 PTY 返回
 `-1`，进程树后端返回 `job_object`；POSIX 可区分普通退出和 signal，Windows 返回 `exited` 及
@@ -204,7 +234,42 @@ string[] blocked_by
 string message
 ```
 
-`prog_cfg` 自身 schema 当前为 2，在 name 之前编码 schema 版本，并在 PTY 后编码 `log_mode`、`log_dir`、`log_file_name`、`log_max_size_kb` 和 `log_archive_count`。所有计数均有界检查。新增或重排字段必须升级协议或内层 schema，不能静默改变布局。
+`prog_cfg` 自身 schema 当前为 3，在日志字段后编码 `memory_limit_kb`、`memory_threshold_kb`、`memory_threshold_samples` 和 `memory_check_interval_s`。所有计数均有界检查。新增或重排字段必须升级协议或内层 schema，不能静默改变布局。
+
+### `0x37` events
+
+请求 payload 为 `string name`（空字符串表示全部）和 `i32 limit`。响应在通用字段后附带 `u64 dropped`、
+`i32 count` 及事件帧。daemon 内存环最多保留 1024 条，`<home>/events.jsonl` 以 1 MiB、2 个归档文件滚动落盘；
+超出内存环的事件通过 `dropped` 计数报告。
+
+此类型保留旧请求和响应布局，供既有客户端兼容使用。事件帧字段不含 `event_id`。
+
+### `0x38` events query
+
+`pm events` 使用此消息类型。请求依次为 `string name`、非负 `i32 limit`、`u64 after_event_id` 和可选的
+`u8 has_cursor`（默认为 1）。空名称匹配所有进程。带 `--after` 时从严格大于游标的第一条匹配事件开始返回。
+不带 `--after` 时发送 `after_event_id = 0`、`has_cursor = 0`，按原有行为返回最近的匹配事件。
+
+成功响应在通用字段后依次为 `u64 dropped`、`u64 oldest_event_id`、`u64 latest_event_id`、`i32 count`、
+事件帧及 `u8 cursor_expired`（0 或 1）。每个事件先编码 `u64 event_id`，随后沿用 `0x37` 事件布局。
+`event_id` 在单次 daemon 运行期间严格递增，并写入 `events.jsonl`。daemon 重启后内存环重新建立，客户端应重新获取游标。
+
+若全局事件环丢弃了 ID 大于所请求游标的事件，`cursor_expired` 为 1。客户端可以使用 `next_after`
+继续查询。返回事件时它等于末条事件 ID。未返回事件时它等于输入游标。
+
+`pm events` 的 JSON 输出顶层键为 `dropped`、`oldest_event_id`、`latest_event_id`、`cursor_expired`、
+`next_after` 和 `events`，每个事件对象包含 `event_id`。人类可读事件列表也显示事件 ID。
+
+### CLI agent 查询
+
+`pm wait <name>` 由 CLI 按间隔请求 `0x23` 列表快照，不会阻塞 daemon 控制循环。默认等待 `online`，
+默认超时 30000 ms，可用 `--state`、`--generation`、`--timeout-ms` 和 `--interval-ms` 调整条件。
+`--json` 输出包含 `ok`、`name`、`state`、`pid`、`generation` 和 `elapsed_ms` 的结果对象，超时时包含
+`error.code = "TIMEOUT"`，并以非零退出码结束。连接、发送、读取响应和两次轮询之间的等待共用这段时间。
+成功和超时的 JSON 均写到标准输出。
+
+`pm capabilities --json` 复用 `0x36` daemon info 响应，由 CLI 输出 agent 能力文档，包含协议和 schema
+版本、命令、平台能力、事件游标及 `wait` 支持情况。它不增加新的 daemon 消息类型。
 
 ## 日志流
 
@@ -234,8 +299,12 @@ CLI 要求该元数据存在，缺少或 mode 不匹配视为客户端与 daemon
 自动重启退避等待，则保持请求，等下一 generation 成功启动后再返回元数据并开始跟随，不回放上一代缓存。
 等待期间被 stop/delete/reload、重启被抑制或下一代启动失败时返回错误。generation 结束时最终帧携带统一退出事件文本
 `[pm_tiny] process \`<name>\` exited: pid=<pid> reason=<reason> code=<code>`，且不跨自动重启。活跃数据帧始终设置
-`MORE`。每个客户端会话最多排队 1 MiB，慢客户端超限时只断开该会话；daemon 始终继续读取子进程管道、更新 tail
-并写盘，不会因慢客户端反压业务进程。
+`MORE`。每个客户端最多积压约 1 MiB 实时日志。实时订阅积压时，daemon 跳过该客户端的部分日志，并在输出中插入
+`[pm_tiny] some live log output was skipped because the subscriber is too slow` 提示。
+客户端读完积压后继续接收实时日志，进程退出时会收到最终帧。daemon 继续读取子进程管道并更新内存日志。
+应用日志、daemon 日志、事件持久化和控制台输出使用独立的有界后台队列。应用日志写入队列限制为每代进程
+1 MiB、总计 8 MiB，队列满时 `inspect` 会报告日志降级和丢弃字节数。事件落盘积压或失败通过
+`info` 的 `events_persistence` 报告，内存中的生命周期事件仍可查询。
 
 `pm log <name> --history` 仅接受 stopped/restart-waiting 且存在已完成 generation 的记录，先输出包含
 generation、UTC 退出时间、PID、reason 和 code 的历史提示，再回放最后一代最多 64 KiB 缓存并立即结束；
@@ -276,7 +345,15 @@ SDK 4.0 在 Linux、Android 和 Windows 使用相同状态机：每个启用客�
 
 ## Windows 差异
 
-Windows 使用 `\\.\pipe\pm_tiny` 的 byte-stream 模式承载同一 v3 帧格式；命名管道的消息边界不作为协议边界，接收端按头部中的 `payload_len` 重组。daemon 主线程通过单个 Asio `io_context` 驱动 overlapped accept、控制会话、根进程退出通知和日志管道，不为客户端或程序创建线程；不完整帧超过 5 秒或帧非法时仅关闭对应连接。控制管道的 SDDL 在每个 `CreateNamedPipeW` 实例上显式应用，默认允许 `SYSTEM`、管理员和本机交互用户，并通过 `PIPE_REJECT_REMOTE_CLIENTS` 拒绝远程访问；非法 SDDL 会阻止 daemon 启动。除上述结构化响应外，普通响应统一为 `i32 status_code + string message`。`stop/delete/restart` 在 generation 对应的完整进程树操作完成后响应；`log` 与 `start --log` 使用按块发送的 `STREAM` 帧，每会话发送队列上限为 1 MiB，慢客户端只会断开自身。
+Windows 使用 `\\.\pipe\pm_tiny` 的 byte-stream 模式承载同一 v3 帧格式。接收端按头部中的
+`payload_len` 重组。daemon 主线程通过单个 Asio `io_context` 接收连接和控制请求、处理根进程退出通知并读取日志。
+每轮最多处理固定数量的回调，再检查进程状态。各后台日志队列各使用一个线程。
+
+控制管道的 SDDL 在每个 `CreateNamedPipeW` 实例上显式应用，默认允许 `SYSTEM`、管理员和本机交互用户，
+并通过 `PIPE_REJECT_REMOTE_CLIENTS` 拒绝远程访问。非法 SDDL 会阻止 daemon 启动。
+普通响应使用 `i32 status_code + string message`。结构化命令可在通用字段后附加字段。
+`stop/delete/restart` 在 generation 对应的完整进程树操作完成后响应。
+`log` 与 `start --log` 使用分块的 `STREAM` 帧，积压和恢复行为与 Linux、Android 一致。
 
 daemon、CLI 和 daemon 注入给应用 SDK 的管道名均可由 `PM_TINY_PIPE_NAME` 覆盖。未设置时，
 Windows CLI 会通过 `PM_TINY_HOME\pm_tiny.yaml` 读取 `pm_tiny_pipe_name`，最后才使用

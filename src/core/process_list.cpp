@@ -31,6 +31,7 @@ void append_process_list(frame_t &frame, const std::vector<process_list_entry> &
     fappend_value<std::int32_t>(frame, process_list_schema_version);
     fappend_value<std::int32_t>(frame, static_cast<std::int32_t>(entries.size()));
     for (const auto &entry : entries) {
+        if (frame.size() >= protocol_v3_max_payload) throw std::length_error(control_response_too_large);
         fappend_value<std::int64_t>(frame, entry.pid);
         fappend_value(frame, entry.name);
         fappend_value(frame, entry.cwd);
@@ -76,7 +77,11 @@ void append_process_list(frame_t &frame, const std::vector<process_list_entry> &
         fappend_value<std::int64_t>(frame, entry.log_retry_remaining_ms);
         fappend_value<std::int32_t>(frame, static_cast<std::int32_t>(entry.log_paths.size()));
         for (const auto &path : entry.log_paths) fappend_value(frame, path);
+        append_bool(frame, entry.has_peak_rss);
+        fappend_value<std::int64_t>(frame, entry.peak_rss_kib);
+        fappend_value<std::int32_t>(frame, entry.memory_breach_count);
     }
+    if (frame.size() > protocol_v3_max_payload) throw std::length_error(control_response_too_large);
 }
 
 std::vector<process_list_entry> read_process_list(iframe_stream &stream) {
@@ -143,6 +148,10 @@ std::vector<process_list_entry> read_process_list(iframe_stream &stream) {
             throw protocol_error("invalid log path count");
         entry.log_paths.resize(static_cast<std::size_t>(log_path_count));
         for (auto &path : entry.log_paths) stream >> path;
+        entry.has_peak_rss = read_bool(stream, "invalid peak-RSS availability flag");
+        stream >> entry.peak_rss_kib >> entry.memory_breach_count;
+        if ((entry.has_peak_rss && entry.peak_rss_kib < 0) || entry.memory_breach_count < 0)
+            throw protocol_error("invalid memory runtime state");
         if (entry.log_retry_remaining_ms < 0) throw protocol_error("invalid log retry delay");
     }
     return entries;

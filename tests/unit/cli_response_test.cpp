@@ -1,5 +1,7 @@
 #include "cli_response.h"
 #include "protocol_v3.h"
+#include "lifecycle_event.h"
+#include "pm_tiny.h"
 
 #include <cstdlib>
 #include <iostream>
@@ -119,5 +121,66 @@ int main() {
     result = interpret_control_response(quit, quit_frame, "4.0.0");
     expect(result.success && result.daemon_pid == 1234 && result.stdout_text.empty(),
            "quit should remain silent and expose the daemon pid");
+
+    parsed_command events;
+    events.kind = command_kind::events;
+    events.events_limit = 10;
+    auto events_frame = response(0, "OK");
+    fappend_value<std::uint64_t>(events_frame, static_cast<std::uint64_t>(1));
+    fappend_value<std::int32_t>(events_frame, static_cast<std::int32_t>(1));
+    pm_tiny::lifecycle_event breach;
+    breach.time_unix_ms = 1700000000000LL;
+    breach.kind = pm_tiny::lifecycle_event_kind::memory_breach;
+    breach.name = "api";
+    breach.generation = 3;
+    breach.value_kib = 2048;
+    breach.detail = "threshold_kib=100";
+    pm_tiny::append_lifecycle_event(events_frame, breach);
+    result = interpret_control_response(events, events_frame, "4.0.0");
+    expect(result.success && result.stdout_text.find("memory_breach") != std::string::npos &&
+           result.stdout_text.find("api") != std::string::npos,
+           "events should render recorded entries");
+    events.events_json = true;
+    result = interpret_control_response(events, events_frame, "4.0.0");
+    expect(result.success &&
+           result.stdout_text.find("\"event\":\"memory_breach\"") != std::string::npos &&
+           result.stdout_text.find("\"dropped\":1") != std::string::npos,
+           "events json should carry entries");
+
+    parsed_command cursor_events;
+    cursor_events.kind = command_kind::events;
+    cursor_events.events_cursor = true;
+    cursor_events.events_json = true;
+    cursor_events.events_after = 1;
+    auto cursor_frame = response(0, "OK");
+    fappend_value<std::uint64_t>(cursor_frame, 3);
+    fappend_value<std::uint64_t>(cursor_frame, 5);
+    fappend_value<std::uint64_t>(cursor_frame, 8);
+    fappend_value<std::int32_t>(cursor_frame, 1);
+    breach.event_id = 7;
+    append_lifecycle_event_v2(cursor_frame, breach);
+    fappend_value<std::uint8_t>(cursor_frame, 1);
+    result = interpret_control_response(cursor_events, cursor_frame, "4.0.0");
+    expect(result.success && result.stdout_text.find("\"cursor_expired\":true") != std::string::npos &&
+           result.stdout_text.find("\"event_id\":7") != std::string::npos &&
+           result.stdout_text.find("\"next_after\":7") != std::string::npos,
+           "cursor events should report event ids and expired cursors");
+
+    parsed_command wait_command;
+    wait_command.kind = command_kind::wait;
+    wait_command.name = "api";
+    wait_command.wait_state = "online";
+    wait_command.wait_generation = 3;
+    wait_command.wait_generation_set = true;
+    process_list_entry process;
+    process.name = "api";
+    process.state = PM_TINY_PROG_STATE_RUNING;
+    process.generation = 3;
+    const auto progress = evaluate_wait_progress(wait_command, {process});
+    expect(progress.matched && progress.generation == 3,
+           "wait should match process state and generation");
+    wait_command.wait_generation = 4;
+    expect(!evaluate_wait_progress(wait_command, {process}).matched,
+           "wait should reject a different generation");
     return 0;
 }

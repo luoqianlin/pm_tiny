@@ -10,6 +10,11 @@ namespace pm_tiny {
 
 class iframe_stream;
 
+constexpr std::size_t live_log_chunk_limit = 64U * 1024U;
+// Keep live streaming below 1 MiB independently of the control response limit.
+constexpr std::size_t live_log_queue_high_water = 1024U * 1024U - 2 * live_log_chunk_limit;
+constexpr char live_log_skipped_notice[] = "\n[pm_tiny] some live log output was skipped because the subscriber is too slow\n";
+
 enum class log_mode_t : std::int32_t {
     split = 0,
     combined = 1,

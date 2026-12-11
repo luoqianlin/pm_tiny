@@ -214,6 +214,8 @@ std::string json_output(const std::vector<process_list_entry> &entries) {
         item["uptime_ms"] = entry.has_uptime ? json(entry.uptime_ms) : json(nullptr);
         item["restart_count"] = entry.restart_count;
         item["memory_kib"] = entry.has_rss ? json(entry.rss_kib) : json(nullptr);
+        item["peak_memory_kib"] = entry.has_peak_rss ? json(entry.peak_rss_kib) : json(nullptr);
+        item["memory_breach_count"] = entry.memory_breach_count;
         item["daemon"] = entry.daemon;
         if (entry.pty == pty_mode_t::unsupported) item["pty"] = nullptr;
         else item["pty"] = entry.pty == pty_mode_t::enabled;

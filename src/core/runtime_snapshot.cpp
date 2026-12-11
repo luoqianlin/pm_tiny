@@ -28,6 +28,32 @@ const char *exit_reason_name(exit_reason_t reason) {
     return "unknown";
 }
 
+void append_crash_record(frame_t &frame, const crash_record &record) {
+    fappend_value<std::int64_t>(frame, record.time_unix_ms);
+    fappend_value<std::uint64_t>(frame, record.generation);
+    fappend_value<std::int32_t>(frame, static_cast<std::int32_t>(record.reason));
+    fappend_value<std::int32_t>(frame, record.code);
+    append_bool(frame, record.core_dumped);
+    fappend_value<std::int64_t>(frame, record.uptime_ms);
+    fappend_value<std::int32_t>(frame, record.restart_count);
+    fappend_value(frame, record.annotation);
+}
+
+crash_record read_crash_record(iframe_stream &stream) {
+    crash_record record;
+    std::int32_t reason = 0;
+    stream >> record.time_unix_ms >> record.generation >> reason >> record.code;
+    if (reason < static_cast<std::int32_t>(exit_reason_t::none) ||
+        reason > static_cast<std::int32_t>(exit_reason_t::unknown))
+        throw protocol_error("invalid crash-record reason");
+    record.reason = static_cast<exit_reason_t>(reason);
+    record.core_dumped = read_bool(stream, "invalid crash-record core-dump flag");
+    stream >> record.uptime_ms >> record.restart_count >> record.annotation;
+    if (record.time_unix_ms < 0 || record.uptime_ms < 0 || record.restart_count < 0)
+        throw protocol_error("invalid crash-record value");
+    return record;
+}
+
 process_list_entry make_process_list_entry(const prog_cfg_t &config,
                                            const runtime_snapshot &runtime) {
     process_list_entry entry;
@@ -42,6 +68,9 @@ process_list_entry make_process_list_entry(const prog_cfg_t &config,
     entry.uptime_ms = runtime.uptime_ms;
     entry.has_rss = runtime.has_rss;
     entry.rss_kib = runtime.rss_kib;
+    entry.has_peak_rss = runtime.has_peak_rss;
+    entry.peak_rss_kib = runtime.peak_rss_kib;
+    entry.memory_breach_count = runtime.memory_breach_count;
     entry.daemon = config.daemon;
     entry.pty = runtime.pty;
     entry.depends_on = config.depends_on;
@@ -100,6 +129,11 @@ void append_runtime_snapshot(frame_t &frame, const runtime_snapshot &snapshot) {
     fappend_value<std::int64_t>(frame, snapshot.log_retry_remaining_ms);
     fappend_value<std::int32_t>(frame, static_cast<std::int32_t>(snapshot.log_paths.size()));
     for (const auto &path : snapshot.log_paths) fappend_value(frame, path);
+    append_bool(frame, snapshot.has_peak_rss);
+    fappend_value<std::int64_t>(frame, snapshot.peak_rss_kib);
+    fappend_value<std::int32_t>(frame, snapshot.memory_breach_count);
+    append_bool(frame, snapshot.memory_limit_enforced);
+    fappend_value(frame, snapshot.memory_limit_degraded_reason);
 }
 
 runtime_snapshot read_runtime_snapshot(iframe_stream &stream) {
@@ -138,9 +172,15 @@ runtime_snapshot read_runtime_snapshot(iframe_stream &stream) {
     if (log_path_count < 0 || log_path_count > 100) throw protocol_error("invalid log path count");
     snapshot.log_paths.resize(static_cast<std::size_t>(log_path_count));
     for (auto &path : snapshot.log_paths) stream >> path;
+    snapshot.has_peak_rss = read_bool(stream, "invalid peak-RSS availability flag");
+    stream >> snapshot.peak_rss_kib >> snapshot.memory_breach_count;
+    snapshot.memory_limit_enforced = read_bool(stream, "invalid memory-limit enforced flag");
+    stream >> snapshot.memory_limit_degraded_reason;
     if ((snapshot.has_last_tick_age && snapshot.last_tick_age_ms < 0) ||
         (snapshot.has_uptime && snapshot.uptime_ms < 0) ||
         (snapshot.has_rss && snapshot.rss_kib < 0) ||
+        (snapshot.has_peak_rss && snapshot.peak_rss_kib < 0) ||
+        snapshot.memory_breach_count < 0 ||
         snapshot.restart_delay_remaining_ms < 0 || snapshot.restart_attempts_in_window < 0 ||
         snapshot.log_retry_remaining_ms < 0)
         throw protocol_error("invalid runtime snapshot value");
@@ -151,6 +191,9 @@ void append_inspect_snapshot(frame_t &frame, const inspect_snapshot &snapshot) {
     fappend_value<std::int32_t>(frame, inspect_schema_version);
     append_prog_cfg(frame, snapshot.config);
     append_runtime_snapshot(frame, snapshot.runtime);
+    if (snapshot.recent_exits.size() > 64) throw protocol_error("crash history too large");
+    fappend_value<std::int32_t>(frame, static_cast<std::int32_t>(snapshot.recent_exits.size()));
+    for (const auto &record : snapshot.recent_exits) append_crash_record(frame, record);
 }
 
 inspect_snapshot read_inspect_snapshot(iframe_stream &stream) {
@@ -160,6 +203,11 @@ inspect_snapshot read_inspect_snapshot(iframe_stream &stream) {
     inspect_snapshot snapshot;
     snapshot.config = read_prog_cfg(stream);
     snapshot.runtime = read_runtime_snapshot(stream);
+    std::int32_t exit_count = 0;
+    stream >> exit_count;
+    if (exit_count < 0 || exit_count > 64) throw protocol_error("invalid crash history count");
+    snapshot.recent_exits.resize(static_cast<std::size_t>(exit_count));
+    for (auto &record : snapshot.recent_exits) record = read_crash_record(stream);
     return snapshot;
 }
 

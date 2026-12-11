@@ -17,7 +17,7 @@ jobs:
       - name: Test
         run: ctest --test-dir build --output-on-failure
       - name: Test release packaging tools
-        run: python3 -m unittest tests/release/test_package_release.py
+        run: python3 -m unittest tests/release/test_package_release.py tests/release/test_release_notes.py
       - name: Upload Linux failure artifacts
         if: failure()
         uses: actions/upload-artifact@v4
@@ -166,6 +166,7 @@ jobs:
             build-msvc/test-artifacts/windows-dependency
             build-msvc/test-artifacts/windows-dependency-runtime
             build-msvc/test-artifacts/windows-concurrent
+            build-msvc/test-artifacts/windows-memory
             build-msvc/test-artifacts/windows-release
           if-no-files-found: ignore
           retention-days: 7

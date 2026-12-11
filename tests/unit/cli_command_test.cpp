@@ -26,6 +26,22 @@ int main() {
     expect(info.success && info.command.kind == command_kind::info && info.command.info_json,
            "info --json should parse");
     expect(!parse({"pm", "info", "extra"}).success, "info extra argument should fail");
+    auto capabilities = parse({"pm", "capabilities", "--json"});
+    expect(capabilities.success && capabilities.command.kind == command_kind::capabilities,
+           "capabilities --json should parse");
+    expect(!parse({"pm", "capabilities"}).success, "capabilities should require --json");
+
+    auto wait = parse({"pm", "wait", "api", "--state", "starting", "--generation", "7",
+                       "--timeout-ms", "5000", "--interval-ms", "25", "--json"});
+    expect(wait.success && wait.command.kind == command_kind::wait && wait.command.name == "api" &&
+           wait.command.wait_state == "starting" && wait.command.wait_generation_set &&
+           wait.command.wait_generation == 7 && wait.command.wait_timeout_ms == 5000 &&
+           wait.command.wait_interval_ms == 25 && wait.command.wait_json,
+           "wait options should parse");
+    expect(!parse({"pm", "wait", "api", "--state", "unknown"}).success,
+           "wait should reject unknown states");
+    expect(!parse({"pm", "wait", "api", "--interval-ms", "0"}).success,
+           "wait interval must be positive");
 
     auto graph = parse({"pm", "graph", "--no-color", "api", "--json"});
     expect(graph.success && graph.command.kind == command_kind::graph, "graph command should parse");
@@ -110,5 +126,40 @@ int main() {
     expect(pm_tiny::cli::command_usage("pm", true).find("log <name> [--history]") != std::string::npos,
            "log history help text missing");
     expect(parse({"pm", "shutdown"}).command.kind == command_kind::quit, "shutdown alias should parse");
+
+    const auto events_all = parse({"pm", "events"});
+    expect(events_all.success && events_all.command.kind == command_kind::events &&
+           events_all.command.events_name.empty() && events_all.command.events_limit == 100 &&
+           !events_all.command.events_json,
+           "events defaults should parse");
+    const auto events_named = parse({"pm", "events", "api", "--limit", "5", "--json"});
+    expect(events_named.success && events_named.command.events_name == "api" &&
+           events_named.command.events_limit == 5 && events_named.command.events_json,
+           "events options should parse");
+    expect(!parse({"pm", "events", "--limit"}).success, "events --limit requires a value");
+    expect(!parse({"pm", "events", "--limit", "-1"}).success, "events --limit must be >= 0");
+    expect(!parse({"pm", "events", "a", "b"}).success, "events accepts one name");
+    expect(!parse({"pm", "events", "--bogus"}).success, "events rejects unknown options");
+    expect(pm_tiny::cli::command_protocol_type(command_kind::events) == 0x38,
+           "events protocol mapping should be shared");
+    expect(pm_tiny::cli::command_usage("pm", true).find("events [name] [--limit N] [--after EVENT_ID] [--json]") !=
+           std::string::npos, "events help text missing");
+    const auto events_cursor = parse({"pm", "events", "api", "--after", "18446744073709551615", "--json"});
+    expect(events_cursor.success && events_cursor.command.events_after_set &&
+           events_cursor.command.events_after == UINT64_MAX,
+           "events cursor should support the full unsigned range");
+    expect(!parse({"pm", "events", "--after", "-1"}).success,
+           "events cursor should reject negative values");
+
+    const auto memory_start = parse({"pm", "start", "app", "--memory-limit-kb", "262144",
+                                     "--memory-threshold-kb", "200000", "--memory-threshold-samples", "5",
+                                     "--memory-check-interval-s", "15", "--", "/bin/true"});
+    expect(memory_start.success && memory_start.command.start.memory_limit_kb == 262144 &&
+           memory_start.command.start.memory_threshold_kb == 200000 &&
+           memory_start.command.start.memory_threshold_samples == 5 &&
+           memory_start.command.start.memory_check_interval_s == 15,
+           "memory start options should parse");
+    expect(!parse({"pm", "start", "app", "--memory-threshold-kb", "10"}).success,
+           "memory options require an executable definition");
     return 0;
 }

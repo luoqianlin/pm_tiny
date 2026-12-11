@@ -56,6 +56,11 @@ std::string render_inspect_snapshot(const inspect_snapshot &snapshot) {
         std::to_string(runtime.last_tick_age_ms) : "-") << fort::endr;
     table << "uptime_ms" << (runtime.has_uptime ? std::to_string(runtime.uptime_ms) : "-") << fort::endr;
     table << "rss_kib" << (runtime.has_rss ? std::to_string(runtime.rss_kib) : "-") << fort::endr;
+    table << "peak_rss_kib" << (runtime.has_peak_rss ? std::to_string(runtime.peak_rss_kib) : "-") << fort::endr;
+    table << "memory_breach_count" << runtime.memory_breach_count << fort::endr;
+    table << "memory_limit_enforced" << bool_text(runtime.memory_limit_enforced) << fort::endr;
+    table << "memory_limit_degraded_reason" << (runtime.memory_limit_degraded_reason.empty() ?
+        "-" : runtime.memory_limit_degraded_reason) << fort::endr;
     table << "start_timeout" << config.start_timeout << fort::endr;
     table << "failure_action" << failure_action_to_str(config.failure_action) << fort::endr;
     table << "heartbeat_timeout" << config.heartbeat_timeout << fort::endr;
@@ -66,6 +71,10 @@ std::string render_inspect_snapshot(const inspect_snapshot &snapshot) {
     table << "restart_window_ms" << config.restart_window_ms << fort::endr;
     table << "restart_max_attempts" << config.restart_max_attempts << fort::endr;
     table << "restart_reset_after_ms" << config.restart_reset_after_ms << fort::endr;
+    table << "memory_limit_kb" << config.memory_limit_kb << fort::endr;
+    table << "memory_threshold_kb" << config.memory_threshold_kb << fort::endr;
+    table << "memory_threshold_samples" << config.memory_threshold_samples << fort::endr;
+    table << "memory_check_interval_s" << config.memory_check_interval_s << fort::endr;
     table << "restart_count" << runtime.restart_count << fort::endr;
     table << "restart_pending" << bool_text(runtime.restart_pending) << fort::endr;
     table << "restart_delay_remaining_ms" << (runtime.restart_pending ?
@@ -84,7 +93,21 @@ std::string render_inspect_snapshot(const inspect_snapshot &snapshot) {
     table << "process_tree_degradation_reason" << (runtime.process_tree_degraded ?
         runtime.process_tree_degradation_reason : "-") << fort::endr;
     table << "config_source" << (runtime.config_source.empty() ? "-" : runtime.config_source) << fort::endr;
-    return table.to_string() + "\n";
+    std::string output = table.to_string() + "\n";
+    if (!snapshot.recent_exits.empty()) {
+        fort::utf8_table exits;
+        exits.set_border_style(FT_BASIC_STYLE);
+        exits << "time_unix_ms" << "generation" << "reason" << "code" << "core_dumped"
+              << "uptime_ms" << "restart_count" << "annotation" << fort::endr;
+        for (auto iter = snapshot.recent_exits.rbegin(); iter != snapshot.recent_exits.rend(); ++iter) {
+            exits << iter->time_unix_ms << iter->generation << exit_reason_name(iter->reason)
+                  << iter->code << bool_text(iter->core_dumped) << iter->uptime_ms
+                  << iter->restart_count << (iter->annotation.empty() ? "-" : iter->annotation)
+                  << fort::endr;
+        }
+        output += "recent exits (newest first):\n" + exits.to_string() + "\n";
+    }
+    return output;
 }
 
 } // namespace cli

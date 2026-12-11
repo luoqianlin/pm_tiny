@@ -12,6 +12,7 @@
 #include "control_command.h"
 #include "prog_cfg_order.h"
 #include "daemon_info.h"
+#include "events_query.h"
 #include "launch_environment.h"
 #include <cerrno>
 #include <cstring>
@@ -73,6 +74,10 @@ pm_tiny::prog_cfg_t snapshot_config(const pm_tiny::prog_info_t &prog) {
     config.daemon = prog.daemon;
     config.heartbeat_timeout = prog.heartbeat_timeout;
     config.oom_score_adj = prog.oom_score_adj;
+    config.memory_limit_kb = prog.memory_limit_kb;
+    config.memory_threshold_kb = prog.memory_threshold_kb;
+    config.memory_threshold_samples = prog.memory_threshold_samples;
+    config.memory_check_interval_s = prog.memory_check_interval_s;
     config.pty = prog.use_pty;
     config.log_mode = prog.log_mode;
     config.log_dir = prog.log_dir;
@@ -104,6 +109,11 @@ pm_tiny::runtime_snapshot snapshot_runtime(const pm_tiny::prog_info_t &prog, std
         runtime.rss_kib = pm_tiny::get_vm_rss_kib(prog.instance.pid);
         runtime.has_rss = runtime.rss_kib >= 0;
     }
+    runtime.has_peak_rss = prog.memory_state.peak_rss_kib >= 0;
+    if (runtime.has_peak_rss) runtime.peak_rss_kib = prog.memory_state.peak_rss_kib;
+    runtime.memory_breach_count = prog.memory_state.breach_count;
+    runtime.memory_limit_enforced = prog.memory_limit_enforced;
+    runtime.memory_limit_degraded_reason = prog.memory_limit_degraded_reason;
     runtime.pty = prog.use_pty ? pm_tiny::pty_mode_t::enabled : pm_tiny::pty_mode_t::disabled;
     runtime.restart_pending = prog.restart_pending;
     if (runtime.restart_pending)
@@ -131,11 +141,11 @@ pm_tiny::runtime_snapshot snapshot_runtime(const pm_tiny::prog_info_t &prog, std
         prog.process_tree_degradation_reason :
         (prog.tree_controller ? prog.tree_controller->degradation_reason() : std::string());
     runtime.config_source = prog.config_source;
-    runtime.log_degraded = prog.log_health.degraded;
-    runtime.log_dropped_bytes = prog.log_health.dropped_bytes;
-    runtime.log_last_error = prog.log_health.last_error;
-    runtime.log_retry_remaining_ms = prog.log_health.degraded
-        ? std::max<std::int64_t>(0, prog.log_health.retry_due_ms - now_ms) : 0;
+    const auto log = prog.log_writer ? prog.log_writer->status() : pm_tiny::file_log_status{};
+    runtime.log_degraded = log.health.degraded;
+    runtime.log_dropped_bytes = log.health.dropped_bytes;
+    runtime.log_last_error = log.health.last_error;
+    runtime.log_retry_remaining_ms = log.retry_remaining_ms;
     for (const auto &path : prog.logfile) if (!path.empty()) runtime.log_paths.push_back(path);
     return runtime;
 }
@@ -172,6 +182,12 @@ pm_tiny::frame_ptr_t make_daemon_info_data(pm_tiny::pm_tiny_server_t &server) {
                      server.is_exiting() ? pm_tiny::daemon_runtime_state::stopping :
                      pm_tiny::daemon_runtime_state::running;
     snapshot.persistence_active = server.persistence_busy();
+    if (server.events_writer) {
+        const auto events = server.events_writer->status();
+        snapshot.events_persistence_degraded = events.health.degraded;
+        if (events.health.degraded) snapshot.events_persistence_error = events.health.last_error;
+        snapshot.events_persistence_failure_count = events.failures;
+    }
     for (const auto &prog : server.pm_tiny_progs) {
         if (prog->config_source == "runtime") ++snapshot.runtime_definition_count;
         else ++snapshot.file_config_count;
@@ -201,6 +217,7 @@ pm_tiny::frame_ptr_t make_daemon_info_data(pm_tiny::pm_tiny_server_t &server) {
     snapshot.log_degraded = log.degraded; snapshot.log_last_error = log.last_error;
     snapshot.pty = true; snapshot.switch_user = true; snapshot.oom_adjust = true;
     snapshot.failure_action = true; snapshot.service_mode = false;
+    snapshot.event_cursor = true;
     snapshot.process_tree_backends = {"cgroup_v2", "process_group"};
     auto frame = pm_tiny::make_control_response_payload(0, "success");
     pm_tiny::append_daemon_info(*frame, snapshot);
@@ -220,6 +237,20 @@ pm_tiny::frame_ptr_t make_prog_info_data(pm_tiny::proglist_t &pm_tiny_progs) {
     }
     pm_tiny::append_process_list(*f, entries);
     return f;
+}
+
+void record_lifecycle_event(pm_tiny::pm_tiny_server_t &server, pm_tiny::lifecycle_event event) {
+    if (event.time_unix_ms == 0) event.time_unix_ms = pm_tiny::current_unix_time_millis();
+    server.events.record(std::move(event));
+}
+
+pm_tiny::lifecycle_event make_prog_event(const pm_tiny::prog_info_t &prog,
+                                         pm_tiny::lifecycle_event_kind kind) {
+    pm_tiny::lifecycle_event event;
+    event.kind = kind;
+    event.name = prog.name;
+    event.generation = prog.instance.generation;
+    return event;
 }
 
 std::unique_ptr<pm_tiny::frame_t> handle_cmd_start(pm_tiny::pm_tiny_server_t &pm_tiny_server,
@@ -348,8 +379,9 @@ std::unique_ptr<pm_tiny::frame_t> handle_cmd_start(pm_tiny::pm_tiny_server_t &pm
         }
         if (pm_tiny_server.start_and_add_prog(target) != 0) {
             const int error = errno == 0 ? EIO : errno;
-            fail(-3, "cannot start `" + request.name + "` as user `" + cfg.run_as +
-                     "`: " + std::strerror(error));
+            const std::string detail = target->last_start_error.empty()
+                ? std::strerror(error) : target->last_start_error;
+            fail(-3, "cannot start `" + request.name + "` as user `" + cfg.run_as + "`: " + detail);
             return wf;
         }
         created.release();
@@ -357,7 +389,10 @@ std::unique_ptr<pm_tiny::frame_t> handle_cmd_start(pm_tiny::pm_tiny_server_t &pm
     if (target->instance.pid == -1 && request.mode == pm_tiny::start_mode::existing) {
         target->reset_restart_policy();
         if (pm_tiny_server.request_start(target) != 0) {
-            fail(-1, std::string("start failed: ") + strerror(errno)); return wf;
+            const int error = errno == 0 ? EIO : errno;
+            fail(-1, "start failed for `" + request.name + "`: " +
+                     (target->last_start_error.empty() ? std::strerror(error) : target->last_start_error));
+            return wf;
         }
     } else if (target->instance.pid != -1 && request.mode == pm_tiny::start_mode::existing) {
         fail(-2, "`" + request.name + "` already running"); return wf;
@@ -405,9 +440,40 @@ void handle_cmd_inspect(pm_tiny::pm_tiny_server_t &pm_tiny_server,
         pm_tiny::inspect_snapshot snapshot;
         snapshot.config = snapshot_config(*prog_info);
         snapshot.runtime = snapshot_runtime(*prog_info, pm_tiny::time::gettime_monotonic_ms());
+        snapshot.recent_exits.assign(prog_info->crash_history.begin(), prog_info->crash_history.end());
         pm_tiny::append_inspect_snapshot(*f, snapshot);
         session->write_frame(f);
     }
+}
+
+void handle_cmd_events(pm_tiny::pm_tiny_server_t &pm_tiny_server,
+                       pm_tiny::iframe_stream &ifs,
+                       std::shared_ptr<pm_tiny::session_t> &session) {
+    std::string name;
+    std::int32_t limit = 100;
+    try {
+        ifs >> name;
+        ifs >> limit;
+    } catch (const std::exception &) {
+        name.clear();
+        limit = 100;
+    }
+    if (limit < 0) limit = 0;
+    if (limit > 100000) limit = 100000;
+    const auto events = pm_tiny_server.events.query(name, static_cast<std::size_t>(limit));
+    auto frame = std::make_unique<pm_tiny::frame_t>();
+    pm_tiny::fappend_value<std::int32_t>(*frame, 0);
+    pm_tiny::fappend_value(*frame, std::string("success"));
+    pm_tiny::fappend_value<std::uint64_t>(*frame, pm_tiny_server.events.dropped_count());
+    pm_tiny::fappend_value<std::int32_t>(*frame, static_cast<std::int32_t>(events.size()));
+    for (const auto &event : events) pm_tiny::append_lifecycle_event(*frame, event);
+    session->write_frame(frame);
+}
+
+void handle_cmd_events_query(pm_tiny::pm_tiny_server_t &server,
+                             pm_tiny::iframe_stream &ifs,
+                             std::shared_ptr<pm_tiny::session_t> &session) {
+    session->write_frame(pm_tiny::make_events_query_response(server.events, ifs));
 }
 
 using prog_ptr_t = pm_tiny::prog_ptr_t;
@@ -455,6 +521,10 @@ void handle_frame(pm_tiny_server_t &pm_tiny_server,
     if (command == pm_tiny::control_command::list) {
         pm_tiny::frame_ptr_t f = make_prog_info_data(pm_tiny_progs);
         session->write_frame(f);
+    } else if (command == pm_tiny::control_command::events) {
+        handle_cmd_events(pm_tiny_server, ifs, session);
+    } else if (command == pm_tiny::control_command::events_query) {
+        handle_cmd_events_query(pm_tiny_server, ifs, session);
     } else if (command == pm_tiny::control_command::info) {
         session->write_frame(make_daemon_info_data(pm_tiny_server));
     } else if (command == pm_tiny::control_command::stop) {
@@ -486,7 +556,9 @@ void handle_frame(pm_tiny_server_t &pm_tiny_server,
                 prog_->fail_pending_log_sessions("log wait canceled by stop");
                 if (prog_->instance.pid != -1) {
                     auto stop_proc_task =
-                            [w = std::weak_ptr<pm_tiny::session_t>(session)](
+                            [w = std::weak_ptr<pm_tiny::session_t>(session),
+                             stop_name = prog_->name,
+                             stop_generation = prog_->instance.generation](
                                     pm_tiny_server_t &pm_tiny_server) {
                                 auto session = w.lock();
                                 if (!session)return;
@@ -500,12 +572,19 @@ void handle_frame(pm_tiny_server_t &pm_tiny_server,
                                 pm_tiny::fappend_value<int>(*wf, 0);
                                 pm_tiny::fappend_value(*wf, "success");
                                 session->write_frame(wf);
+                                pm_tiny::lifecycle_event stop_event;
+                                stop_event.kind = pm_tiny::lifecycle_event_kind::stop;
+                                stop_event.name = stop_name;
+                                stop_event.generation = stop_generation;
+                                record_lifecycle_event(pm_tiny_server, std::move(stop_event));
                             };
                     prog_->async_kill_prog();
                     prog_->enqueue_after_termination(stop_proc_task);
                 } else {
                     prog_->set_state(PM_TINY_PROG_STATE_STOPED);
                     pm_tiny_server.mark_dependency_stopped(prog_);
+                    record_lifecycle_event(pm_tiny_server,
+                                           make_prog_event(*prog_, pm_tiny::lifecycle_event_kind::stop));
                     auto wf = std::make_unique<pm_tiny::frame_t>();
                     pm_tiny::fappend_value<int>(*wf, 0);
                     pm_tiny::fappend_value(*wf, "success");
@@ -521,11 +600,16 @@ void handle_frame(pm_tiny_server_t &pm_tiny_server,
         auto wf = handle_cmd_start(pm_tiny_server, ifs, session);
         session->write_frame(wf);
     } else if (command == pm_tiny::control_command::save) {
-        if (pm_tiny_server.is_reloading() || pm_tiny_server.persistence_busy() ||
-            !pm_tiny_server.begin_save_proc_to_cfg()) {
+        std::string save_error;
+        if (pm_tiny_server.is_reloading() || pm_tiny_server.persistence_busy()) {
             auto wf = std::make_unique<pm_tiny::frame_t>();
             pm_tiny::fappend_value<int>(*wf, -1);
             pm_tiny::fappend_value(*wf, "persistence operation busy");
+            session->write_frame(wf);
+        } else if (!pm_tiny_server.begin_save_proc_to_cfg(save_error)) {
+            auto wf = std::make_unique<pm_tiny::frame_t>();
+            pm_tiny::fappend_value<int>(*wf, -1);
+            pm_tiny::fappend_value(*wf, save_error.empty() ? "save failed" : save_error);
             session->write_frame(wf);
         } else {
             pm_tiny_server.wait_save_sessions.emplace_back(session);
@@ -563,7 +647,9 @@ void handle_frame(pm_tiny_server_t &pm_tiny_server,
                     return;
                 }
                 auto delete_prog_task =
-                        [sw = std::weak_ptr<pm_tiny::session_t>(session)](
+                        [sw = std::weak_ptr<pm_tiny::session_t>(session),
+                         delete_name = prog_->name,
+                         delete_generation = prog_->instance.generation](
                                 pm_tiny_server_t &pm_tiny_server) {
                             auto session = sw.lock();
                             if (!session)return;
@@ -577,6 +663,11 @@ void handle_frame(pm_tiny_server_t &pm_tiny_server,
                             pm_tiny::fappend_value<int>(*wf, 0);
                             pm_tiny::fappend_value(*wf, "success");
                             session->write_frame(wf);
+                            pm_tiny::lifecycle_event delete_event;
+                            delete_event.kind = pm_tiny::lifecycle_event_kind::delete_prog;
+                            delete_event.name = delete_name;
+                            delete_event.generation = delete_generation;
+                            record_lifecycle_event(pm_tiny_server, std::move(delete_event));
                         };
 
                 if (prog_->instance.pid != -1) {
@@ -750,6 +841,8 @@ void handle_frame(pm_tiny_server_t &pm_tiny_server,
                 prog->state = PM_TINY_PROG_STATE_RUNING;
                 prog->last_tick_timepoint = pm_tiny::time::gettime_monotonic_ms();
                 prog->heartbeat_action_due_ms = 0;
+                record_lifecycle_event(pm_tiny_server,
+                                       make_prog_event(*prog, pm_tiny::lifecycle_event_kind::ready));
                 proglist_t pl;
                 pl.push_back(prog);
                 pm_tiny_server.spawn1(pl);

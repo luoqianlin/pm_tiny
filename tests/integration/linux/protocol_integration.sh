@@ -70,9 +70,30 @@ signal_mask_after=$(awk '/^SigBlk:/ {print $2}' "/proc/$DAEMON_PID/status")
 [[ "$signal_mask_after" == "$signal_mask_before" ]]
 
 "$BIN/pm" start relative_exec --no-daemon --cwd /tmp -- ../bin/sleep 30 >/dev/null
+wait_online=$("$BIN/pm" wait relative_exec --state online --timeout-ms 2000 --json)
+python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["ok"] and d["state"] == "online" and d["generation"] > 0' "$wait_online"
+if "$BIN/pm" wait relative_exec --state stopped --timeout-ms 10 --interval-ms 3000 --json >"$TMP/wait.json"; then
+    echo "wait unexpectedly succeeded for an online process" >&2
+    exit 1
+fi
+python3 -c 'import json,sys; d=json.load(sys.stdin); assert not d["ok"] and d["error"]["code"] == "TIMEOUT" and d["elapsed_ms"] < 1000' <"$TMP/wait.json"
 relative_exec_inspect=$("$BIN/pm" inspect relative_exec)
 [[ "$relative_exec_inspect" == *"/bin/sleep"* ]]
 "$BIN/pm" stop relative_exec --no-list >/dev/null
+for _ in $(seq 1 50); do
+    events_json=$("$BIN/pm" events relative_exec --limit 20 --json)
+    if python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert any(e["name"] == "relative_exec" for e in d["events"])' "$events_json"; then break; fi
+    sleep .05
+done
+python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert any(e["name"] == "relative_exec" for e in d["events"])' "$events_json"
+latest_event_id=$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["events"]; print(d["latest_event_id"])' "$events_json")
+recent_event=$("$BIN/pm" events relative_exec --limit 1 --json)
+oldest_event=$("$BIN/pm" events relative_exec --after 0 --limit 1 --json)
+python3 -c 'import json,sys; recent, oldest = map(json.loads, sys.argv[1:]); assert recent["events"][0]["event_id"] > oldest["events"][0]["event_id"]' "$recent_event" "$oldest_event"
+events_after=$("$BIN/pm" events relative_exec --after "$latest_event_id" --json)
+python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert not d["events"] and not d["cursor_expired"] and d["next_after"] == d["latest_event_id"]' "$events_after"
+capabilities=$("$BIN/pm" capabilities --json)
+python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["schema_version"] == 1 and d["features"]["event_cursor"] and d["features"]["wait"]' "$capabilities"
 "$BIN/pm" delete relative_exec --no-list >/dev/null
 
 if id nobody >/dev/null 2>&1 && [[ $(id -u nobody) != "$(id -u)" ]]; then
@@ -189,7 +210,7 @@ wait_for_control_recovery
 
 "$BIN/pm" --version | grep -qF "pm_tiny: $EXPECTED_VERSION"
 "$BIN/pm" ls | grep -q 'Total: 0'
-"$BIN/pm" ls --json | python3 -c 'import json,sys; data=json.load(sys.stdin); assert data == {"schema_version": 5, "total": 0, "processes": []}'
+"$BIN/pm" ls --json | python3 -c 'import json,sys; data=json.load(sys.stdin); assert data == {"schema_version": 6, "total": 0, "processes": []}'
 mkdir -p "$TMP/yaml-cwd"
 cat > "$TMP/yaml-cwd/runner" <<'EOF'
 #!/bin/sh
@@ -381,7 +402,10 @@ grep -q '\[pm_tiny\] process `log_delete` exited:' "$TMP/log-delete.out"
 wait_for_fd_recovery
 
 "$BIN/pm" start combined_log --no-daemon --log-mode combined -- /usr/bin/printf combined-marker >/dev/null
-for _ in $(seq 1 20); do [[ -f "$TMP/logs/combined_log.log" ]] && break; sleep .05; done
+for _ in $(seq 1 100); do
+    [[ -f "$TMP/logs/combined_log.log" ]] && grep -q combined-marker "$TMP/logs/combined_log.log" && break
+    sleep .05
+done
 grep -q combined-marker "$TMP/logs/combined_log.log"
 [[ ! -e "$TMP/logs/combined_log_stdout.log" ]]
 "$BIN/pm" delete combined_log --no-list >/dev/null
@@ -440,8 +464,76 @@ interrupt_log() {
 interrupt_log log_interrupt "$tmp_dir/log-interrupt.out"
 interrupt_log log_interrupt_busy /dev/null
 ' bash "$BIN/pm" "$TMP"
+
+# A blocked terminal must resume on the same subscription after the queue fills.
+python3 - "$BIN/pm" <<'PY'
+import errno
+import json
+import os
+import pty
+import select
+import subprocess
+import sys
+import time
+import tty
+
+pm = sys.argv[1]
+name = "log_interrupt_busy"
+notice = b"[pm_tiny] some live log output was skipped because the subscriber is too slow\n"
+exit_message = b"[pm_tiny] process `log_interrupt_busy` exited:"
+master, slave = pty.openpty()
+tty.setraw(slave)
+client = subprocess.Popen([pm, "log", name], stdout=slave, stderr=subprocess.PIPE)
+os.close(slave)
+output = bytearray()
+
+def read_until(check):
+    deadline = time.monotonic() + 5
+    while not check() and time.monotonic() < deadline:
+        if not select.select([master], [], [], .1)[0]:
+            continue
+        try:
+            chunk = os.read(master, 65536)
+        except OSError as error:
+            if error.errno != errno.EIO:
+                raise
+            break
+        output.extend(chunk)
+        assert len(output) <= 16 * 1024 * 1024, "too much log data without reaching the expected marker"
+    assert check(), f"expected log data missing, client status={client.poll()}"
+
+try:
+    subprocess.run([pm, "start", "low_rate", "--no-daemon", "--start-timeout", "0", "--",
+                    "/bin/sh", "-c",
+                    'i=1; while [ "$i" -le 40 ]; do echo "low:$i"; sleep .04; i=$((i+1)); done'],
+                   check=True, stdout=subprocess.DEVNULL, timeout=5)
+    low = subprocess.Popen([pm, "log", "low_rate"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    time.sleep(1.2)
+    listing = subprocess.check_output([pm, "list", "--json"], timeout=5)
+    assert any(p["name"] == name and p["state"] == "online" for p in json.loads(listing)["processes"])
+    read_until(lambda: notice + b"y\n" in output or notice + b"\ny\n" in output)
+    low_output, low_error = low.communicate(timeout=5)
+    expected = [f"low:{i}".encode() for i in range(1, 41)]
+    assert low.returncode == 0, low_error
+    assert [line for line in low_output.splitlines() if line.startswith(b"low:")] == expected
+    history = subprocess.check_output([pm, "log", "low_rate", "--history"], timeout=5)
+    assert [line for line in history.splitlines() if line.startswith(b"low:")] == expected
+    subprocess.run([pm, "stop", name, "--no-list"], check=True, timeout=5)
+    read_until(lambda: exit_message in output)
+    assert client.wait(timeout=5) == 0, client.stderr.read()
+finally:
+    if "low" in locals() and low.poll() is None:
+        low.kill()
+        low.wait(timeout=5)
+    if client.poll() is None:
+        client.kill()
+        client.wait(timeout=5)
+    client.stderr.close()
+    os.close(master)
+PY
 "$BIN/pm" delete log_interrupt --no-list >/dev/null
 "$BIN/pm" delete log_interrupt_busy --no-list >/dev/null
+"$BIN/pm" delete low_rate --no-list >/dev/null
 
 python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); s.connect(sys.argv[1]); s.sendall(b"BAD!"); s.close()' "$TMP/pm.sock"
 "$BIN/pm" ls | grep -q 'Total: 0'

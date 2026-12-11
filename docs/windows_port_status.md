@@ -41,9 +41,9 @@
 
 当前 Windows 与 Linux 已统一以下公共接口：
 
-- CLI 命令均为 `list/graph/start/stop/restart/delete/log/inspect/info/save/reload/quit`，动态
+- 两个平台均支持 `list/graph/start/stop/restart/delete/log/inspect/info/events/wait/capabilities/save/reload/quit`，动态
   `start`、结构化 argv、环境继承和 `--log` 语义相同。
-- 使用同一协议 v3、start request/response、list schema v5、inspect schema v2、依赖状态机、
+- 使用同一协议 v3、start request/response、list schema v6、inspect schema v3、依赖状态机、
   重启策略和 CLI renderer。
 - `waiting/starting/online/failed/blocked`、generation、ready/tick、最后退出、重启状态和
   `config_source` 等公共字段含义相同。
@@ -63,6 +63,7 @@
 | 指定运行用户 | 支持非空 `user` | 尚不支持 | Windows 明确拒绝，不静默使用 daemon 身份启动 |
 | OOM 调整 | 支持 `oom_score_adj` | 仅接受默认值 0 | 这是 Linux/Android 内核能力；后续资源限制应分别映射到 cgroup 和 Job Object |
 | failure action | 支持 `skip/restart/reboot` | 支持 `skip/restart` | Windows 明确拒绝 `reboot`；超时重启等待完整 Job Object 清空并复用统一退避策略 |
+| 内存限制与监控 | cgroup 硬上限、常驻内存软阈值和 `oom_kill` 计数 | Job Object 进程内存限额和常驻内存软阈值 | Windows 将硬限额终止标记为疑似原因。软阈值沿用 `failure_action` 和重启退避策略 |
 | 最后退出原因 | 区分正常退出与 signal，并返回退出码或信号编号 | 返回正常退出及 Windows exit code | 字段相同，但不在 Windows 伪造 POSIX signal |
 | 系统服务集成 | Ubuntu systemd 安装脚本 | Windows SCM 安装、状态和卸载脚本 | 服务管理保持平台原生实现 |
 | 发布与升级 | 版本目录、原子 `current` 链接和 journal 回滚 | 版本目录、`current.release`、SCM BinaryPath journal 回滚 | manifest/SHA-256、隔离健康检查和失败恢复语义一致 |
@@ -146,7 +147,8 @@ cmake -E chdir build-msvc ctest -C Release --output-on-failure
 ```
 
 完整 CTest 必须包含 `windows_protocol_integration`、`windows_lifecycle_transition_integration`、
-`windows_dependency_mutation_integration`、`windows_concurrent_control_integration` 和 MSVC 专属的
+`windows_dependency_runtime_integration`、`windows_dependency_mutation_integration`、
+`windows_concurrent_control_integration`、`windows_memory_breach_integration` 和 MSVC 专属的
 `windows_service_integration`、`windows_release_transaction_integration`。
 生命周期公共代码变更还应运行 `termination_job_test` 和 `control_operation_test`。构建后检查：
 

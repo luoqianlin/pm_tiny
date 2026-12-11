@@ -45,6 +45,7 @@ public:
     void stop();
     bool persistence_busy() const;
     void refresh_process_exit_watches();
+    void close_process_logs(const std::string &name, unsigned long long generation);
 
 private:
     void handle_async_request(const std::shared_ptr<AsyncNamedPipeSession> &session,
@@ -62,6 +63,8 @@ private:
     pm_tiny::protocol_message handle_message(const pm_tiny::protocol_message &request);
     pm_tiny::protocol_message handle_list(const pm_tiny::protocol_message &request);
     pm_tiny::protocol_message handle_info(const pm_tiny::protocol_message &request);
+    pm_tiny::protocol_message handle_events(const pm_tiny::protocol_message &request);
+    pm_tiny::protocol_message handle_events_query(const pm_tiny::protocol_message &request);
     std::string handle_stop(const std::string &name);
     std::string handle_restart(const std::string &name);
     pm_tiny::protocol_message handle_start(const pm_tiny::protocol_message &message,
@@ -97,3 +100,4 @@ private:
 
 } // namespace win
 } // namespace pm_tiny
+    pm_tiny::protocol_message handle_events(const pm_tiny::protocol_message &request);

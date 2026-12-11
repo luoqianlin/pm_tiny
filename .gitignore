@@ -24,4 +24,6 @@
 /build_win/
 /logs/
 /out/
+/__pycache__/
+/**/__pycache__/
 /pm_tiny_stdout.log

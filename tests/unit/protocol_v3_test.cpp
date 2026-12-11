@@ -71,6 +71,10 @@ int main() {
     start.config.log_file_name = "api.log";
     start.config.log_max_size_kb = 8192;
     start.config.log_archive_count = 7;
+    start.config.memory_limit_kb = 131072;
+    start.config.memory_threshold_kb = 100000;
+    start.config.memory_threshold_samples = 4;
+    start.config.memory_check_interval_s = 20;
     start.inherited_env = {"PATH=/usr/bin", "LANG=C"};
     start.show_log = true;
     std::vector<std::uint8_t> start_payload;
@@ -84,12 +88,25 @@ int main() {
            decoded_start.config.log_dir == start.config.log_dir &&
            decoded_start.config.log_file_name == start.config.log_file_name &&
            decoded_start.config.log_max_size_kb == 8192 && decoded_start.config.log_archive_count == 7);
+    assert(decoded_start.config.memory_limit_kb == 131072 &&
+           decoded_start.config.memory_threshold_kb == 100000 &&
+           decoded_start.config.memory_threshold_samples == 4 &&
+           decoded_start.config.memory_check_interval_s == 20);
     pm_tiny::frame_t old_config;
     pm_tiny::fappend_value<std::int32_t>(old_config, 1);
     rejected = false;
     try {
         pm_tiny::iframe_stream old_config_stream(old_config);
         (void)pm_tiny::read_prog_cfg(old_config_stream);
+    } catch (const pm_tiny::protocol_error &) { rejected = true; }
+    assert(rejected);
+    pm_tiny::start_request invalid_memory = start;
+    invalid_memory.config.memory_threshold_samples = 0;
+    std::vector<std::uint8_t> invalid_memory_payload;
+    pm_tiny::append_start_request(invalid_memory_payload, invalid_memory);
+    rejected = false;
+    try {
+        (void)pm_tiny::read_start_request(invalid_memory_payload);
     } catch (const pm_tiny::protocol_error &) { rejected = true; }
     assert(rejected);
     assert(decoded_start.inherited_env == start.inherited_env && decoded_start.show_log);

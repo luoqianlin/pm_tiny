@@ -77,11 +77,16 @@ Android 构建固定静态链接 libc++，产物不依赖 `libc++_shared.so`。
 | `pm stop\|restart\|delete <name>` | 停止、重启或删除进程。 |
 | `pm log <name> [--history]` / `pm inspect <name>` | 跟随运行中进程日志，或查看已停止进程最后一代缓存；检查配置与运行信息。 |
 | `pm info [--json]` | 查看 daemon 生效配置及来源、运行模式、平台能力和健康状态。 |
+| `pm events [name] [--after EVENT_ID] [--json]` | 查询生命周期事件，并可从事件 ID 游标续读。 |
+| `pm wait <name> [--state STATE] [--generation N] [--timeout-ms N] [--interval-ms N] [--json]` | 等待进程达到指定状态和 generation。 |
+| `pm capabilities --json` | 输出 agent 可读取的平台能力和 schema 信息。 |
 | `pm save` / `pm reload` | 持久化当前配置或重新加载配置文件。 |
 | `pm quit` / `pm version` | 退出守护进程或查看版本。 |
 
-完整参数以 `pm --help`（Android 为 `pm2 --help`）为准。`list --json`、`graph --json` 和
-`info --json` 提供适合自动化脚本使用的稳定结构化输出。
+动态定义的 `cwd` 会被解析并持久化为绝对路径。省略 `--cwd` 时使用执行 `pm start` 的当前目录；该目录被删除后，正在运行的进程不会立即停止，但后续启动或 `pm save` 会明确失败，且不会自动切换到其他目录。
+
+完整参数以 `pm --help`（Android 为 `pm2 --help`）为准。`list --json`、`graph --json`、`info --json`、
+`events --json`、`wait --json` 和 `capabilities --json` 提供适合自动化脚本使用的结构化输出。
 
 Linux/Android 需要以其他用户运行动态命令时，应让 root `pm_tiny` 直接切换身份，例如
 `pm start task --user root -- /usr/local/bin/task`，不要依赖交互式 `sudo`。省略 `--user` 时 daemon

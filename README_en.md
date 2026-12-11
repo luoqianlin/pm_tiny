@@ -76,10 +76,16 @@ Android builds statically link libc++, so binaries do not depend on `libc++_shar
 | `pm start <name>` | Start a configured process and its dependency closure. |
 | `pm stop\|restart\|delete <name>` | Stop, restart, or remove a process. |
 | `pm log <name> [--history]` / `pm inspect <name>` | Follow a running generation or show the final cached generation of a stopped process; inspect configuration and runtime details. |
+| `pm info [--json]` | Inspect daemon configuration, runtime, and health. |
+| `pm events [name] [--after EVENT_ID] [--json]` | Query lifecycle events and resume from an event ID cursor. |
+| `pm wait <name> [--state STATE] [--generation N] [--timeout-ms N] [--interval-ms N] [--json]` | Wait for a process to reach a state and generation. |
+| `pm capabilities --json` | Report supported features and data format versions. |
 | `pm save` / `pm reload` | Persist current definitions or reload the configuration file. |
 | `pm quit` / `pm version` | Stop the daemon or show its version. |
 
-Use `pm --help` (`pm2 --help` on Android) for all options. `list --json` and `graph --json` provide stable structured output for automation.
+Dynamic `cwd` values are resolved and persisted as absolute paths. When `--cwd` is omitted, `pm start` uses its current directory. If that directory is later removed, a running process continues, while a later start or `pm save` reports the missing directory.
+
+Use `pm --help` (`pm2 --help` on Android) for all options. `list --json`, `graph --json`, `info --json`, `events --json`, `wait --json`, and `capabilities --json` provide structured output for automation.
 
 On Linux/Android, run a root `pm_tiny` daemon and let it switch identity directly, for example
 `pm start task --user root -- /usr/local/bin/task`; interactive `sudo` is not supported. When `--user` is

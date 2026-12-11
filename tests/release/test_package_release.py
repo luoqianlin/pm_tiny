@@ -31,6 +31,7 @@ class ReleasePackageTest(unittest.TestCase):
                 "linux-x86_64": {
                     "archive": "tar.gz",
                     "architecture": "x86_64",
+                    "build_environment_keys": ["compiler", "cmake"],
                     "binaries": ["pm_tiny", "pm"],
                     "repository_files": ["LICENSE", "README.md"],
                     "compatibility": {
@@ -62,6 +63,8 @@ class ReleasePackageTest(unittest.TestCase):
             path = self.binaries / name
             path.write_bytes(b"fixture-" + name.encode("ascii"))
             path.chmod(0o755)
+        (self.binaries / "toolchain.txt").write_text(
+            "compiler=fixture compiler\ncmake=fixture cmake\n", encoding="utf-8")
 
     def tearDown(self):
         self.temporary.cleanup()
@@ -91,7 +94,14 @@ class ReleasePackageTest(unittest.TestCase):
                 destination / "pm-tiny-4.1.0-linux-x86_64",
                 "4.1.0", self.commit, "linux-x86_64")
         self.assertEqual(metadata["toolchain"], "fixture compiler")
+        self.assertEqual(metadata["build_environment"], {
+            "compiler": "fixture compiler", "cmake": "fixture cmake"})
         self.assertNotIn(str(self.repo), json.dumps(metadata))
+
+    def test_toolchain_metadata_is_required(self):
+        (self.binaries / "toolchain.txt").unlink()
+        with self.assertRaisesRegex(ValueError, "toolchain.txt"):
+            self.package(self.root / "missing-toolchain")
 
     def test_release_files_reject_symlinks(self):
         stage = self.root / "symlink-stage"

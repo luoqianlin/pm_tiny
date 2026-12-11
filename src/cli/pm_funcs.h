@@ -6,6 +6,7 @@
 #define PM_TINY_PM_FUNCS_H
 
 #include "session.h"
+#include "cli_command.h"
 #include <signal.h>
 #include "pm_tiny_enum.h"
 #include "dependency_graph_renderer.h"
@@ -39,6 +40,12 @@ namespace pm_funcs {
     bool loop_read_show_process_log(pm_tiny::session_t &session);
 
     bool inspect_proc(pm_tiny::session_t &session, const std::string &app_name);
+
+    bool show_events(pm_tiny::session_t &session, const pm_tiny::cli::parsed_command &command);
+    bool wait_for_state(const pm_tiny::cli::parsed_command &command,
+                        const std::function<std::unique_ptr<pm_tiny::session_t>(
+                            std::chrono::steady_clock::time_point)> &connect);
+    bool display_capabilities(pm_tiny::session_t &session);
 
     bool pm_tiny_quit(pm_tiny::session_t &session);
 

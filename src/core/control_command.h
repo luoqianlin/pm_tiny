@@ -24,6 +24,8 @@ enum class control_command : std::uint16_t {
     reload = 0x34,
     quit = 0x35,
     info = 0x36,
+    events = 0x37,
+    events_query = 0x38,
 };
 
 struct decoded_control_request {

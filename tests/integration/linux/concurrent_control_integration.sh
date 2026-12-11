@@ -44,7 +44,7 @@ assert_daemon_healthy() {
     "$BIN/pm" list --json | python3 -c '
 import json, sys
 data = json.load(sys.stdin)
-assert data["schema_version"] == 5
+assert data["schema_version"] == 6
 assert isinstance(data["processes"], list)
 for item in data["processes"]:
     assert item["state"] in {"online", "starting", "stopped", "failed", "waiting", "blocked"}

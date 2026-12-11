@@ -14,6 +14,7 @@
 #include "process_reaper.h"
 #include "daemon_config.h"
 #include "lifecycle_orchestrator.h"
+#include "platform/linux/cgroup_fs.h"
 
 using prog_ptr_t = pm_tiny::prog_ptr_t;
 using proglist_t = pm_tiny::proglist_t;
@@ -106,6 +107,22 @@ static void check_delayed_exit_sig(pm_tiny_server_t &tiny_server) {
     }
 }
 
+static void record_restart_event(pm_tiny_server_t &server, prog_ptr_t prog,
+                                 const pm_tiny::restart_decision &decision) {
+    if (decision.restart) {
+        auto event = make_prog_event(*prog, pm_tiny::lifecycle_event_kind::restart_scheduled);
+        char detail[64];
+        snprintf(detail, sizeof(detail), "delay_ms=%d,attempt=%d",
+                 decision.delay_ms, decision.attempts_in_window);
+        event.detail = detail;
+        record_lifecycle_event(server, std::move(event));
+    } else {
+        auto event = make_prog_event(*prog, pm_tiny::lifecycle_event_kind::restart_suppressed);
+        event.detail = pm_tiny::restart_attempt_limit_reason;
+        record_lifecycle_event(server, std::move(event));
+    }
+}
+
 /*void kill_prog(prog_ptr_t prog) {
     bool find = xx_kill_1(prog, SIGTERM);
     if (find) {
@@ -156,6 +173,56 @@ void check_delayed_chld_sig(pm_tiny_server_t &tiny_server) {
                     p->last_wstatus = wstatus;
                     p->has_last_exit = true;
                     p->last_exit_time_unix_ms = pm_tiny::current_unix_time_millis();
+                    {
+                        pm_tiny::crash_record record;
+                        record.time_unix_ms = p->last_exit_time_unix_ms;
+                        record.generation = p->instance.generation;
+                        if (WIFEXITED(wstatus)) {
+                            record.reason = pm_tiny::exit_reason_t::exited;
+                            record.code = WEXITSTATUS(wstatus);
+                        } else if (WIFSIGNALED(wstatus)) {
+                            record.reason = pm_tiny::exit_reason_t::signaled;
+                            record.code = WTERMSIG(wstatus);
+#ifdef WCOREDUMP
+                            record.core_dumped = WCOREDUMP(wstatus);
+#endif
+                        } else {
+                            record.reason = pm_tiny::exit_reason_t::unknown;
+                            record.code = wstatus;
+                        }
+                        record.uptime_ms = life_time;
+                        record.restart_count = p->dead_count;
+                        if (record.reason == pm_tiny::exit_reason_t::signaled &&
+                            record.code == SIGKILL &&
+                            p->instance.tree.mode == pm_tiny::process_tree_mode::cgroup &&
+                            !p->instance.tree.cgroup_path.empty()) {
+                            const long long oom_kills =
+                                pm_tiny::read_cgroup_oom_kill_count(p->instance.tree.cgroup_path);
+                            if (oom_kills >= 0 && p->cgroup_oom_kill_baseline >= 0 &&
+                                oom_kills > p->cgroup_oom_kill_baseline) {
+                                record.annotation = "oom_kill";
+                                auto oom_event = make_prog_event(*p, pm_tiny::lifecycle_event_kind::memory_limit_oom);
+                                oom_event.code = record.code;
+                                oom_event.uptime_ms = record.uptime_ms;
+                                oom_event.restart_count = record.restart_count;
+                                oom_event.core_dumped = record.core_dumped;
+                                oom_event.detail = "cgroup memory limit";
+                                record_lifecycle_event(tiny_server, std::move(oom_event));
+                            }
+                        }
+                        p->crash_history.push_back(record);
+                        while (p->crash_history.size() > pm_tiny::crash_history_capacity) {
+                            p->crash_history.pop_front();
+                        }
+                        auto exit_event = make_prog_event(*p, pm_tiny::lifecycle_event_kind::exit);
+                        exit_event.code = record.code;
+                        exit_event.uptime_ms = record.uptime_ms;
+                        exit_event.restart_count = record.restart_count;
+                        exit_event.core_dumped = record.core_dumped;
+                        exit_event.detail = pm_tiny::exit_reason_name(record.reason);
+                        if (!record.annotation.empty()) exit_event.detail += ":" + record.annotation;
+                        record_lifecycle_event(tiny_server, std::move(exit_event));
+                    }
                     p->close_fds(tiny_server.lmkdFd);
                     const bool tree_empty = p->is_tree_empty();
                     if (!tree_empty) {
@@ -165,8 +232,9 @@ void check_delayed_chld_sig(pm_tiny_server_t &tiny_server) {
                             p->state != PM_TINY_PROG_STATE_REQUEST_STOP &&
                             p->state != PM_TINY_PROG_STATE_REQUEST_DELETE;
                         if (should_restart) {
-                            p->enqueue_after_termination([p, now_ms, life_time](pm_tiny_server_t &) {
+                            p->enqueue_after_termination([p, now_ms, life_time](pm_tiny_server_t &server) {
                                 const auto decision = p->plan_automatic_restart(now_ms, life_time);
+                                record_restart_event(server, p, decision);
                                 if (decision.restart) {
                                     p->state = PM_TINY_PROG_STATE_WAITING_START;
                                     PM_TINY_DLOG_INFO("`%s` restart scheduled in %dms (attempt %d)",
@@ -197,6 +265,7 @@ void check_delayed_chld_sig(pm_tiny_server_t &tiny_server) {
                                        || !p->daemon;
                     if (!normal_exit) {
                         const auto decision = p->plan_automatic_restart(now_ms, life_time);
+                        record_restart_event(tiny_server, p, decision);
                         if (decision.restart) {
                             p->dead_count++;
                             p->state = PM_TINY_PROG_STATE_WAITING_START;
@@ -297,6 +366,7 @@ void check_delayed_chld_sig(pm_tiny_server_t &tiny_server) {
             prog->state = PM_TINY_PROG_STATE_RUNING;
             prog->last_tick_timepoint = now_ms;
             prog->heartbeat_action_due_ms = 0;
+            record_lifecycle_event(tiny_server, make_prog_event(*prog, pm_tiny::lifecycle_event_kind::ready));
             PM_TINY_DLOG_INFO("`%s` start timeout accepted as ready because failure_action is skip",
                               prog->name.c_str());
         } else if (event.action == pm_tiny::lifecycle_timeout_action::ignore) {
@@ -309,12 +379,21 @@ void check_delayed_chld_sig(pm_tiny_server_t &tiny_server) {
                 ? "start" : "heartbeat";
             PM_TINY_DLOG_INFO("`%s` %s timeout restart requested",
                               prog->name.c_str(), timeout_name);
+            {
+                auto timeout_event = make_prog_event(*prog,
+                    event.kind == pm_tiny::lifecycle_timeout_kind::startup
+                        ? pm_tiny::lifecycle_event_kind::start_timeout
+                        : pm_tiny::lifecycle_event_kind::heartbeat_timeout);
+                timeout_event.detail = "restart";
+                record_lifecycle_event(tiny_server, std::move(timeout_event));
+            }
             prog->async_kill_prog();
             prog->enqueue_after_termination(
                 [prog, timeout_name](pm_tiny_server_t &server) mutable {
                     const auto restart_now_ms = pm_tiny::time::gettime_monotonic_ms();
                     const auto runtime_ms = restart_now_ms - prog->last_startup_ms;
                     const auto decision = prog->plan_automatic_restart(restart_now_ms, runtime_ms);
+                    record_restart_event(server, prog, decision);
                     if (decision.restart) {
                         ++prog->dead_count;
                         prog->state = PM_TINY_PROG_STATE_WAITING_START;
@@ -335,6 +414,61 @@ void check_delayed_chld_sig(pm_tiny_server_t &tiny_server) {
             pm_tiny::process_reboot();
             reboot = true;
             break;
+        }
+    }
+
+    for (auto &prog : pm_tiny_progs) {
+        if (tiny_server.is_exiting() || prog->instance.pid <= 0) continue;
+        if (prog->memory_threshold_kb <= 0 && prog->memory_limit_kb <= 0) continue;
+        if (prog->state == PM_TINY_PROG_STATE_REQUEST_STOP ||
+            prog->state == PM_TINY_PROG_STATE_REQUEST_DELETE) continue;
+        pm_tiny::memory_monitor_config monitor_config;
+        monitor_config.threshold_kib = prog->memory_threshold_kb;
+        monitor_config.required_samples = prog->memory_threshold_samples;
+        monitor_config.interval_ms =
+            static_cast<std::int64_t>(std::max(1, prog->memory_check_interval_s)) * 1000;
+        if (now_ms < prog->memory_state.next_sample_due_ms) continue;
+        const std::int64_t rss_kib = pm_tiny::get_vm_rss_kib(prog->instance.pid);
+        if (!pm_tiny::memory_monitor_sample(monitor_config, prog->memory_state,
+                                            prog->instance.generation, now_ms, rss_kib)) continue;
+        PM_TINY_DLOG_WARN("`%s` RSS %lld KiB exceeded threshold %d KiB for %d consecutive samples",
+                          prog->name.c_str(), static_cast<long long>(rss_kib),
+                          prog->memory_threshold_kb, prog->memory_threshold_samples);
+        auto breach_event = make_prog_event(*prog, pm_tiny::lifecycle_event_kind::memory_breach);
+        breach_event.value_kib = rss_kib;
+        breach_event.detail = "threshold_kib=" + std::to_string(prog->memory_threshold_kb);
+        record_lifecycle_event(tiny_server, std::move(breach_event));
+        const auto memory_action = pm_tiny::decide_lifecycle_timeout(
+            pm_tiny::lifecycle_timeout_kind::heartbeat, prog->failure_action);
+        if (memory_action == pm_tiny::lifecycle_timeout_action::restart) {
+            PM_TINY_DLOG_INFO("`%s` memory breach restart requested", prog->name.c_str());
+            prog->async_kill_prog();
+            prog->enqueue_after_termination(
+                [prog](pm_tiny_server_t &server) mutable {
+                    const auto restart_now_ms = pm_tiny::time::gettime_monotonic_ms();
+                    const auto runtime_ms = restart_now_ms - prog->last_startup_ms;
+                    const auto decision = prog->plan_automatic_restart(restart_now_ms, runtime_ms);
+                    record_restart_event(server, prog, decision);
+                    if (decision.restart) {
+                        ++prog->dead_count;
+                        prog->state = PM_TINY_PROG_STATE_WAITING_START;
+                        PM_TINY_DLOG_INFO("`%s` memory breach restart scheduled in %dms (attempt %d)",
+                                          prog->name.c_str(), decision.delay_ms,
+                                          decision.attempts_in_window);
+                    } else {
+                        PM_TINY_DLOG_ERROR("`%s` memory breach restart suppressed after %d attempts",
+                                           prog->name.c_str(), decision.attempts_in_window);
+                        server.flag_startup_fail(prog);
+                    }
+                });
+        } else if (memory_action == pm_tiny::lifecycle_timeout_action::reboot) {
+            PM_TINY_DLOG_INFO("`%s` memory breach reboot now.", prog->name.c_str());
+            pm_tiny::process_reboot();
+            reboot = true;
+            break;
+        } else {
+            PM_TINY_DLOG_INFO("`%s` memory breach ignored because failure_action is skip",
+                              prog->name.c_str());
         }
     }
 
@@ -439,7 +573,7 @@ int open_uds_listen_fd(const std::string &sock_path
     }
     int sfd;
     struct sockaddr_un my_addr{};
-    sfd = socket(AF_UNIX, SOCK_STREAM, 0);
+    sfd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (sfd == -1) {
         PM_TINY_DLOG_ERROR_ERRNO("socket");
         std::exit(EXIT_FAILURE);
@@ -480,14 +614,15 @@ int open_uds_listen_fd(const std::string &sock_path
 }
 
 int check_quit_or_reload(pm_tiny_server_t &pm_tiny_server) {
-    int save_result = -1;
+    pm_tiny::persistence_result save_result;
     if (pm_tiny_server.poll_save_proc_to_cfg(save_result)) {
         for (auto &weak_session : pm_tiny_server.wait_save_sessions) {
             auto session = weak_session.lock();
             if (!session || session->is_close()) continue;
             auto response = std::make_unique<pm_tiny::frame_t>();
-            pm_tiny::fappend_value<int>(*response, save_result == 0 ? 0 : 1);
-            pm_tiny::fappend_value(*response, save_result == 0 ? "save success" : "save fail");
+            pm_tiny::fappend_value<int>(*response, save_result.code == 0 ? 0 : 1);
+            pm_tiny::fappend_value(*response, save_result.code == 0 ? "save success" :
+                                   (save_result.message.empty() ? "save failed" : save_result.message));
             session->write_frame(response);
         }
         pm_tiny_server.wait_save_sessions.clear();
@@ -564,6 +699,20 @@ void start(pm_tiny_server_t &pm_tiny_server) {
     }
     signal_wakeup_fd = signal_pipe[1];
     install_signal_handlers();
+    {
+        const std::string events_path = pm_tiny_server.pm_tiny_home_dir + "/events.jsonl";
+        pm_tiny_server.events_writer = std::make_unique<pm_tiny::async_file_log>(
+            std::vector<std::string>{events_path}, 1024 * 1024, 2, pm_tiny::file_log_kind::events);
+        std::string events_error;
+        if (!pm_tiny_server.events_writer->open_at_startup(events_error)) {
+            PM_TINY_DLOG_ERROR("open events log `%s` failed: %s", events_path.c_str(), events_error.c_str());
+        }
+        auto *events_sink = pm_tiny_server.events_writer.get();
+        pm_tiny_server.events.set_line_sink([events_sink](const std::string &line, std::string &) {
+            events_sink->append(0, line + '\n');
+            return true;
+        });
+    }
     pm_tiny_server.spawn();
     std::vector<pm_tiny::session_ptr_t> &sessions = pm_tiny_server.sessions;
     sigset_t osigmask;
@@ -797,6 +946,7 @@ int main(int argc, char *argv[]) {
     log_config.max_size_bytes = static_cast<std::size_t>(pm_tiny_cfg.log_max_size_kb) * 1024U;
     log_config.archive_count = pm_tiny_cfg.log_archive_count;
     log_config.mirror_console = !parsed.options.daemonize;
+    log_config.background_io = true;
     log_config.minimum_level = minimum_level;
     std::string log_error;
     pm_tiny::configure_daemon_log(log_config, log_error);

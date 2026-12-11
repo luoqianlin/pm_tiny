@@ -14,6 +14,8 @@
 #include <string.h>
 #include <fcntl.h>
 #include "pm_sys.h"
+#include "program_log.h"
+#include "daemon_log.h"
 
 #if PM_TINY_SERVER
 
@@ -22,7 +24,6 @@
 #endif
 namespace pm_tiny {
 
-    namespace { constexpr std::size_t session_queue_limit = 1024U * 1024U; }
 
     std::ostream &operator<<(std::ostream &os, frame_t const &f) {
         std::stringstream ss;
@@ -107,7 +108,7 @@ namespace pm_tiny {
                 decoder_.feed(buf, static_cast<std::size_t>(nread));
                 while (!decoder_.empty()) recv_messages_.push_back(decoder_.pop());
             } catch (const protocol_error &ex) {
-                std::fprintf(stderr, "protocol decode error: %s\n", ex.what());
+                PM_TINY_DLOG_WARN("protocol decode error: %s", ex.what());
                 this->close();
                 return -1;
             }
@@ -123,16 +124,16 @@ namespace pm_tiny {
             auto f = this->send_buf.front().get();
             if (!f->empty()) {
                 ssize_t wbytes;
-                wbytes = safe_send(this->fd_, f->data(), f->size(), MSG_NOSIGNAL);
+                wbytes = safe_send(this->fd_, f->data() + send_offset_, f->size() - send_offset_, MSG_NOSIGNAL);
                 if (wbytes > 0) {
                     total_bytes += (int) wbytes;
-                    int remaning = (int) (f->size() - wbytes);
-                    if (remaning > 0) {
-                        f->erase(f->begin(), f->begin() + wbytes);
-                        queued_bytes_ -= static_cast<std::size_t>(wbytes);
+                    sent_bytes_ += static_cast<std::size_t>(wbytes);
+                    send_offset_ += static_cast<std::size_t>(wbytes);
+                    queued_bytes_ -= static_cast<std::size_t>(wbytes);
+                    if (send_offset_ < f->size()) {
                         break;
                     } else {
-                        queued_bytes_ -= f->size();
+                        send_offset_ = 0;
                         this->send_buf.pop_front();
                     }
                 } else {
@@ -222,6 +223,13 @@ namespace pm_tiny {
     }
 
     int session_t::write_frame(const frame_ptr_t &f, int block) {
+        if (!f || is_close()) return -1;
+        if (f->size() > protocol_v3_max_payload) {
+            auto error = std::make_unique<frame_t>();
+            fappend_value<std::int32_t>(*error, -1);
+            fappend_value(*error, control_response_too_large);
+            return write_frame(error, block);
+        }
         protocol_message message;
         message.type = current_message_type_;
         message.flags = protocol_flag_response;
@@ -238,7 +246,7 @@ namespace pm_tiny {
         auto encoded = protocol_encode(message);
         auto wf = std::make_unique<pm_tiny::frame_t>(encoded.begin(), encoded.end());
         if (!this->is_close()) {
-            if (queued_bytes_ + wf->size() > session_queue_limit) {
+            if (queued_bytes_ + wf->size() > control_send_queue_limit) {
                 this->close();
                 return -1;
             }
@@ -265,7 +273,7 @@ namespace pm_tiny {
         message.payload.assign(f->begin() + 1, f->end());
         auto encoded = protocol_encode(message);
         auto wf = std::make_unique<pm_tiny::frame_t>(encoded.begin(), encoded.end());
-        if (queued_bytes_ + wf->size() > session_queue_limit) {
+        if (queued_bytes_ + wf->size() > control_send_queue_limit) {
             this->close();
             return -1;
         }
@@ -287,7 +295,7 @@ namespace pm_tiny {
         message.payload = *f;
         auto encoded = protocol_encode(message);
         auto wf = std::make_unique<pm_tiny::frame_t>(encoded.begin(), encoded.end());
-        if (queued_bytes_ + wf->size() > session_queue_limit) {
+        if (queued_bytes_ + wf->size() > control_send_queue_limit) {
             this->close();
             return -1;
         }
@@ -297,6 +305,18 @@ namespace pm_tiny {
         do { n += this->write(); } while (block && this->sbuf_size() > 0 && !this->is_close());
         if (!this->sbuf_empty() && write_notifier_) write_notifier_();
         return n;
+    }
+
+    void session_t::write_live_log(const frame_ptr_t &frame) {
+        if (is_close()) return;
+        if (queued_bytes_ < live_log_queue_high_water) {
+            live_log_skipping_ = false;
+            write_stream_frame(frame, 0, true);
+        } else if (!live_log_skipping_) {
+            live_log_skipping_ = true;
+            auto notice = str_to_frames(1, live_log_skipped_notice);
+            write_stream_frame(notice.front(), 0, true);
+        }
     }
 
     void session_t::mark_close() {
@@ -309,7 +329,7 @@ namespace pm_tiny {
 
     int session_t::shutdown_read() {
         this->mark_close();
-        return shutdown(fd_, SHUT_RD);
+        return is_close() ? 0 : shutdown(fd_, SHUT_RD);
     }
 
     void session_t::set_write_notifier(std::function<void()> notifier) {

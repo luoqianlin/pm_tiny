@@ -36,6 +36,7 @@ public:
                        process_exit_handler handler, std::string &error_message);
     bool watch_process_log(HANDLE pipe, std::string name, unsigned long long generation,
                            process_log_handler handler, std::string &error_message);
+    void close_process_logs(const std::string &name, unsigned long long generation);
     void stop();
 
 private:

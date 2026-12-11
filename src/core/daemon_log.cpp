@@ -1,6 +1,8 @@
 #include "daemon_log.h"
 
 #include "rotating_log_writer.h"
+#include "async_file_log.h"
+#include "log_io_queue.h"
 
 #include <algorithm>
 #include <chrono>
@@ -123,10 +125,24 @@ public:
         max_size_bytes_ = config.max_size_bytes;
         archive_count_ = config.archive_count;
         last_error_.clear();
+        background_io_ = config.background_io;
+        console_overflow_ = false;
+        file_sink_.reset();
         writer_.reset();
+        if (background_io_) {
+            start_file_log_workers();
+            (void)console_queue();
+        }
         if (config.path.empty()) {
             error.clear();
             return true;
+        }
+        if (background_io_) {
+            file_sink_ = std::make_unique<async_file_log>(
+                std::vector<std::string>{path_}, max_size_bytes_, archive_count_, file_log_kind::daemon);
+            if (file_sink_->open_at_startup(error)) return true;
+            console_write(2, "[error] [daemon] daemon log open failed: " + error + "\n");
+            return false;
         }
         std::unique_ptr<rotating_log_writer> writer(new rotating_log_writer(
             config.path, config.max_size_bytes, config.archive_count));
@@ -143,6 +159,9 @@ public:
     void reset() {
         std::lock_guard<std::mutex> lock(mutex_);
         writer_.reset();
+        file_sink_.reset();
+        background_io_ = false;
+        console_overflow_ = false;
         mirror_console_ = true;
         minimum_level_ = daemon_log_level_t::info;
         path_.clear();
@@ -157,6 +176,13 @@ public:
         while (!message.empty() && (message.back() == '\n' || message.back() == '\r'))
             message.pop_back();
         const std::string line = timestamp_prefix(level) + message + "\n";
+        const int descriptor = level >= daemon_log_level_t::error ? 2 : 1;
+        if (background_io_) {
+            const bool fallback = !file_sink_ || file_sink_->status().health.degraded;
+            if (file_sink_) file_sink_->append(0, line);
+            if (mirror_console_ || fallback) console_write(descriptor, line);
+            return;
+        }
         if (writer_) {
             std::string error;
             if (!writer_->append(line.data(), line.size(), error)) {
@@ -166,7 +192,7 @@ public:
             }
         }
         if (mirror_console_ || !writer_) {
-            write_descriptor(level >= daemon_log_level_t::error ? 2 : 1, line);
+            write_descriptor(descriptor, line);
         }
     }
 
@@ -180,12 +206,39 @@ public:
         result.sink = writer_ ? "file" : (path_.empty() ? "console" : "console_fallback");
         result.degraded = !last_error_.empty();
         result.last_error = last_error_;
+        if (background_io_ && file_sink_) {
+            const auto file = file_sink_->status();
+            result.sink = file.health.degraded ? "console_fallback" : "file";
+            result.degraded = file.health.degraded;
+            result.last_error = file.health.degraded ? file.health.last_error : std::string{};
+        }
+        if (console_overflow_ && !result.degraded) {
+            result.degraded = true;
+            result.last_error = "Daemon console queue is full";
+        }
         return result;
     }
 
 private:
+    static log_io_queue &console_queue() {
+        constexpr std::size_t limit = 256 * 1024;
+        static log_io_queue console(limit, limit);
+        return console;
+    }
+
+    void console_write(int descriptor, std::string line) {
+        const auto size = line.size();
+        console_overflow_ = !console_queue().submit(console_owner_, size, [descriptor, line = std::move(line)] {
+            write_descriptor(descriptor, line);
+        });
+    }
+
     std::mutex mutex_;
     std::unique_ptr<rotating_log_writer> writer_;
+    std::unique_ptr<async_file_log> file_sink_;
+    const std::shared_ptr<log_io_queue::producer> console_owner_ = std::make_shared<log_io_queue::producer>();
+    bool background_io_ = false;
+    bool console_overflow_ = false;
     bool mirror_console_ = true;
     daemon_log_level_t minimum_level_ = daemon_log_level_t::info;
     std::string path_;

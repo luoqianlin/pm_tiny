@@ -33,6 +33,12 @@ int main() {
     list.type = static_cast<std::uint16_t>(pm_tiny::control_command::list);
     expect(pm_tiny::decode_control_request(list).success, "list should not require a name");
 
+    pm_tiny::protocol_message events;
+    events.type = static_cast<std::uint16_t>(pm_tiny::control_command::events);
+    expect(pm_tiny::decode_control_request(events).success, "events should not require a name");
+    expect(std::string(pm_tiny::control_command_name(pm_tiny::control_command::events)) == "events",
+           "events command name should round-trip");
+
     pm_tiny::protocol_message info;
     info.type = static_cast<std::uint16_t>(pm_tiny::control_command::info);
     expect(pm_tiny::decode_control_request(info).success, "empty info request should decode");

@@ -18,6 +18,8 @@ bool is_known_control_command(std::uint16_t type) {
         case control_command::reload:
         case control_command::quit:
         case control_command::info:
+        case control_command::events:
+        case control_command::events_query:
             return true;
     }
     return false;
@@ -40,6 +42,8 @@ bool control_command_requires_name(control_command command) {
         case control_command::reload:
         case control_command::quit:
         case control_command::info:
+        case control_command::events:
+        case control_command::events_query:
             return false;
     }
     return false;
@@ -61,6 +65,8 @@ const char *control_command_name(control_command command) {
         case control_command::reload: return "reload";
         case control_command::quit: return "quit";
         case control_command::info: return "info";
+        case control_command::events: return "events";
+        case control_command::events_query: return "events_query";
     }
     return "unknown";
 }

@@ -5,6 +5,7 @@
     "linux-x86_64": {
       "archive": "tar.gz",
       "architecture": "x86_64",
+      "build_environment_keys": ["compiler", "cmake"],
       "binaries": ["pm_tiny", "pm"],
       "repository_files": [
         "LICENSE",
@@ -25,6 +26,7 @@
     "android-arm64-v8a": {
       "archive": "tar.gz",
       "architecture": "arm64-v8a",
+      "build_environment_keys": ["ndk", "clang", "android_api"],
       "android_api": 30,
       "ndk_version": "25.1.8937393",
       "binaries": ["pm_tiny", "pm2"],
@@ -40,6 +42,7 @@
     "windows-x64-msvc": {
       "archive": "zip",
       "architecture": "x64",
+      "build_environment_keys": ["toolchain", "visual_studio"],
       "toolchain": "VS 2022/MSVC",
       "binaries": ["pm_tiny.exe", "pm.exe"],
       "repository_files": [

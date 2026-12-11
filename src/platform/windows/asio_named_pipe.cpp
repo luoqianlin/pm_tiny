@@ -1,5 +1,6 @@
 #include "asio_named_pipe.h"
 #include "daemon_config.h"
+#include "control_command.h"
 
 #include <asio.hpp>
 
@@ -9,12 +10,12 @@
 #include <deque>
 #include <iostream>
 #include <algorithm>
+#include <chrono>
 
 #include <sddl.h>
 
 namespace pm_tiny { namespace win {
 
-namespace { constexpr std::size_t session_queue_limit = 1024U * 1024U; }
 
 namespace {
 
@@ -33,6 +34,7 @@ std::wstring control_pipe_sddl() {
 
 class AsyncNamedPipeSession::impl {
 public:
+    using clock = std::chrono::steady_clock;
     impl(asio::io_context &io_value, HANDLE handle,
          AsyncNamedPipeServer::request_handler handler_value)
         : stream(io_value, handle), handler(std::move(handler_value)) {}
@@ -43,10 +45,14 @@ public:
     std::array<std::uint8_t, 4096> read_buffer{};
     std::deque<std::vector<std::uint8_t> > writes;
     std::size_t queued_bytes = 0;
+    std::size_t write_offset = 0;
     bool writing = false;
     bool closed = false;
     bool finish_after_writes = false;
-    unsigned long long last_activity_ms = GetTickCount64();
+    bool received_request = false;
+    clock::time_point accepted_at = clock::now();
+    clock::time_point partial_since{};
+    clock::time_point write_progress{};
 };
 
 AsyncNamedPipeSession::AsyncNamedPipeSession(std::unique_ptr<impl> impl_value)
@@ -58,30 +64,51 @@ void AsyncNamedPipeSession::start() {
     impl_->stream.async_read_some(asio::buffer(impl_->read_buffer),
         [self](const asio::error_code &error, std::size_t count) {
             if (error) { self->close(); return; }
-            self->impl_->last_activity_ms = GetTickCount64();
+            auto &state = *self->impl_;
             try {
-                self->impl_->decoder.feed(self->impl_->read_buffer.data(), count);
-                while (!self->impl_->decoder.empty())
-                    self->impl_->handler(self, self->impl_->decoder.pop());
+                state.decoder.feed(state.read_buffer.data(), count);
+                if (state.decoder.has_buffered_input()) {
+                    if (state.partial_since == impl::clock::time_point{} || !state.decoder.empty())
+                        state.partial_since = impl::clock::now();
+                } else {
+                    state.partial_since = {};
+                }
+                while (!state.closed && !state.decoder.empty()) {
+                    auto request = state.decoder.pop();
+                    state.received_request = true;
+                    try {
+                        state.handler(self, request);
+                    } catch (const std::length_error &) {
+                        self->send(make_control_response(request, -1, control_response_too_large));
+                        self->finish();
+                    }
+                }
             } catch (const std::exception &) {
                 self->close();
                 return;
             }
-            self->start();
+            if (!state.closed) self->start();
         });
 }
 
 void AsyncNamedPipeSession::send(protocol_message message) {
     if (impl_->closed) return;
+    if (message.payload.size() > protocol_v3_max_payload &&
+        !(message.flags & protocol_flag_stream)) {
+        message.flags = protocol_flag_response | protocol_flag_error;
+        message.payload.clear();
+        fappend_value<std::int32_t>(message.payload, -1);
+        fappend_value(message.payload, control_response_too_large);
+    }
     auto wire = protocol_encode(message);
-    if (impl_->queued_bytes + wire.size() > session_queue_limit) {
+    if (impl_->queued_bytes + wire.size() > control_send_queue_limit) {
         close();
         return;
     }
     impl_->queued_bytes += wire.size();
     impl_->writes.push_back(std::move(wire));
-    impl_->last_activity_ms = GetTickCount64();
     if (impl_->writing) return;
+    impl_->write_progress = impl::clock::now();
     impl_->writing = true;
     write_next();
 }
@@ -93,11 +120,20 @@ void AsyncNamedPipeSession::write_next() {
         return;
     }
     auto self = shared_from_this();
-    asio::async_write(impl_->stream, asio::buffer(impl_->writes.front()),
-        [self](const asio::error_code &error, std::size_t) {
-            if (error) { self->close(); return; }
-            self->impl_->queued_bytes -= self->impl_->writes.front().size();
-            self->impl_->writes.pop_front();
+    const auto &frame = impl_->writes.front();
+    constexpr std::size_t write_chunk_size = 64 * 1024;
+    const auto remaining = std::min(frame.size() - impl_->write_offset, write_chunk_size);
+    impl_->stream.async_write_some(asio::buffer(frame.data() + impl_->write_offset, remaining),
+        [self](const asio::error_code &error, std::size_t count) {
+            if (error || count == 0) { self->close(); return; }
+            auto &state = *self->impl_;
+            state.write_progress = impl::clock::now();
+            state.queued_bytes -= count;
+            state.write_offset += count;
+            if (state.write_offset == state.writes.front().size()) {
+                state.writes.pop_front();
+                state.write_offset = 0;
+            }
             self->write_next();
         });
 }
@@ -149,6 +185,7 @@ public:
             auto self = shared_from_this();
             handle.async_read_some(asio::buffer(buffer),
                 [self](const asio::error_code &error, std::size_t count) {
+                    if (self->complete) return;
                     if (!error && count > 0 && self->handler)
                         self->handler(self->name, self->generation, self->buffer.data(), count, false);
                     if (!error) { self->read(); return; }
@@ -245,6 +282,11 @@ public:
             accept_wait.reset();
         }
         CloseHandle(event); event = nullptr;
+        expire_sessions();
+        if (sessions.size() >= max_control_sessions) {
+            CloseHandle(connected_pipe);
+            return;
+        }
         auto session = std::shared_ptr<AsyncNamedPipeSession>(new AsyncNamedPipeSession(
             std::unique_ptr<AsyncNamedPipeSession::impl>(
                 new AsyncNamedPipeSession::impl(io, connected_pipe, handler))));
@@ -253,12 +295,20 @@ public:
     }
 
     void expire_sessions() {
-        const auto now = GetTickCount64();
+        using clock = AsyncNamedPipeSession::impl::clock;
+        const auto now = clock::now();
         for (auto it = sessions.begin(); it != sessions.end();) {
             auto session = it->lock();
-            if (!session) { it = sessions.erase(it); continue; }
-            if (session->impl_->decoder.has_buffered_input() &&
-                now - session->impl_->last_activity_ms > 5000) session->close();
+            if (!session || session->impl_->closed) { it = sessions.erase(it); continue; }
+            const auto &state = *session->impl_;
+            if ((!state.received_request && now - state.accepted_at >= control_request_timeout) ||
+                (state.partial_since != clock::time_point{} &&
+                 now - state.partial_since >= control_request_timeout) ||
+                (state.writing && now - state.write_progress >= control_write_stall_timeout)) {
+                session->close();
+                it = sessions.erase(it);
+                continue;
+            }
             ++it;
         }
     }
@@ -307,7 +357,8 @@ bool AsyncNamedPipeServer::start(std::string &error_message) {
 bool AsyncNamedPipeServer::poll(std::string &error_message) {
     error_message.clear();
     impl_->io.restart();
-    impl_->io.poll();
+    constexpr std::size_t callbacks_per_poll = 128;
+    for (std::size_t i = 0; i < callbacks_per_poll && impl_->io.poll_one(); ++i) {}
     impl_->process_watches.erase(
         std::remove_if(impl_->process_watches.begin(), impl_->process_watches.end(),
                        [](const std::shared_ptr<impl::process_watch> &watch) { return watch->complete; }),
@@ -374,6 +425,16 @@ bool AsyncNamedPipeServer::watch_process_log(HANDLE pipe, std::string name,
     impl_->log_watches.push_back(watch);
     watch->read();
     return true;
+}
+
+void AsyncNamedPipeServer::close_process_logs(const std::string &name, unsigned long long generation) {
+    for (auto &watch : impl_->log_watches) {
+        if (watch->complete || watch->name != name || watch->generation != generation) continue;
+        watch->handler = {};
+        watch->complete = true;
+        asio::error_code ignored;
+        watch->handle.close(ignored);
+    }
 }
 
 void AsyncNamedPipeServer::stop() {

@@ -61,6 +61,8 @@ namespace pm_tiny {
         bool sbuf_empty() const;
 
         bool rbuf_empty() const;
+        bool has_partial_request() const { return decoder_.has_buffered_input(); }
+        std::uint64_t sent_bytes() const { return sent_bytes_; }
 
         frame_ptr_t read_frame(int block = 0);
 
@@ -76,6 +78,7 @@ namespace pm_tiny {
 
         int write_stream_frame(const pm_tiny::frame_ptr_t &f, int block = 0,
                                bool more = false);
+        void write_live_log(const frame_ptr_t &frame);
 
         void mark_close();
 
@@ -114,12 +117,15 @@ namespace pm_tiny {
         std::deque<protocol_message> recv_messages_ = {};
         std::deque<frame_ptr_t> send_buf = {};
         std::size_t queued_bytes_ = 0;
+        std::size_t send_offset_ = 0;
+        std::uint64_t sent_bytes_ = 0;
         frame_t recv_frame_buf_;
         protocol_decoder decoder_;
         std::uint16_t current_message_type_ = 0;
         std::uint32_t current_request_id_ = 0;
         std::uint32_t next_request_id_ = 1;
         bool mark_closed_ = false;
+        bool live_log_skipping_ = false;
         std::function<void()> write_notifier_;
         bool has_peer_credentials_ = false;
         pid_t peer_pid_ = -1;

@@ -166,15 +166,21 @@ endif ()
 add_library(pm_tiny_logging STATIC
         src/core/program_log.cpp
         src/core/daemon_log.cpp
+        src/core/log_io_queue.cpp
+        src/core/async_file_log.cpp
         ${PM_TINY_DAEMON_LOG_PLATFORM_SOURCE}
         ${PM_TINY_ROTATING_LOG_WRITER_SOURCE})
 target_include_directories(pm_tiny_logging PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/core)
+target_link_libraries(pm_tiny_logging PRIVATE Threads::Threads)
 if (PM_TINY_ON_WINDOWS)
     target_compile_definitions(pm_tiny_logging PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 endif ()
 
 add_library(pm_tiny_runtime STATIC
         src/core/daemon_info.cpp
+        src/core/events_query.cpp
+        src/core/lifecycle_event.cpp
+        src/core/memory_monitor.cpp
         src/core/process_list.cpp
         src/core/runtime_snapshot.cpp)
 target_include_directories(pm_tiny_runtime PUBLIC
@@ -402,8 +408,15 @@ if (PM_TINY_ON_WINDOWS)
         target_link_libraries(program_log_test PRIVATE pm_tiny_logging)
         add_executable(daemon_log_test tests/unit/daemon_log_test.cpp)
         target_link_libraries(daemon_log_test PRIVATE pm_tiny_logging)
+        add_executable(async_file_log_test tests/unit/async_file_log_test.cpp)
+        target_link_libraries(async_file_log_test PRIVATE pm_tiny_logging)
+        add_test(NAME async_file_log_test COMMAND async_file_log_test)
         add_executable(daemon_info_test tests/unit/daemon_info_test.cpp)
         target_link_libraries(daemon_info_test PRIVATE pm_tiny_cli_output)
+        add_executable(memory_monitor_test tests/unit/memory_monitor_test.cpp)
+        target_link_libraries(memory_monitor_test PRIVATE pm_tiny_runtime)
+        add_executable(lifecycle_event_test tests/unit/lifecycle_event_test.cpp)
+        target_link_libraries(lifecycle_event_test PRIVATE pm_tiny_runtime)
     endif ()
 else ()
     add_executable(pm
@@ -452,8 +465,10 @@ endif ()
 add_subdirectory(sdk)
 if (PM_TINY_BUILD_TESTS)
     add_executable(pm_sdk_ready_tick_probe tests/fixtures/sdk_ready_tick_probe.cpp)
+    add_executable(memory_growth_fixture tests/fixtures/memory_growth_fixture.cpp)
 elseif ("${CMAKE_SYSTEM_NAME}" STREQUAL "Android")
     add_executable(pm_sdk_ready_tick_probe EXCLUDE_FROM_ALL tests/fixtures/sdk_ready_tick_probe.cpp)
+    add_executable(memory_growth_fixture EXCLUDE_FROM_ALL tests/fixtures/memory_growth_fixture.cpp)
 endif ()
 if (PM_TINY_BUILD_FUZZERS)
     add_subdirectory(tests/fuzz)
@@ -481,6 +496,8 @@ if (PM_TINY_BUILD_TESTS)
         add_test(NAME program_log_test COMMAND program_log_test)
         add_test(NAME daemon_log_test COMMAND daemon_log_test)
         add_test(NAME daemon_info_test COMMAND daemon_info_test)
+        add_test(NAME memory_monitor_test COMMAND memory_monitor_test)
+        add_test(NAME lifecycle_event_test COMMAND lifecycle_event_test)
         function(pm_tiny_add_windows_protocol_test test_name scenario artifacts timeout labels)
             add_test(NAME ${test_name}
                     COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass
@@ -488,6 +505,7 @@ if (PM_TINY_BUILD_TESTS)
                     -Daemon $<TARGET_FILE:pm_tiny>
                     -Cli $<TARGET_FILE:pm>
                     -SdkProbe $<TARGET_FILE:pm_sdk_ready_tick_probe>
+                    -MemoryFixture $<TARGET_FILE:memory_growth_fixture>
                     -ProtocolProbe $<TARGET_FILE:windows_protocol_probe>
                     -TreeFixture $<TARGET_FILE:windows_process_tree_fixture>
                     -SourceDir ${CMAKE_CURRENT_SOURCE_DIR}
@@ -505,6 +523,8 @@ if (PM_TINY_BUILD_TESTS)
                 dependency-runtime windows-dependency-runtime 60 "integration;windows;dependency")
         pm_tiny_add_windows_protocol_test(windows_concurrent_control_integration
                 concurrent-controls windows-concurrent 360 "integration;windows;concurrency")
+        pm_tiny_add_windows_protocol_test(windows_memory_breach_integration
+                memory-breach windows-memory 60 "integration;windows;memory;restart")
         if (MSVC)
             add_test(NAME windows_service_integration
                     COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass

@@ -161,6 +161,17 @@ bool posix_cgroup_fs::remove_group(const std::string &path, std::string &reason)
     return remove_recursive(path, reason);
 }
 
+long long read_cgroup_oom_kill_count(const std::string &group) {
+    std::ifstream events(group + "/memory.events");
+    if (!events) return -1;
+    std::string key;
+    long long value = 0;
+    while (events >> key >> value) {
+        if (key == "oom_kill") return value;
+    }
+    return -1;
+}
+
 int posix_cgroup_fs::signal_pid(pid_t pid, int signo) {
     return ::kill(pid, signo);
 }

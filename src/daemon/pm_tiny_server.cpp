@@ -11,11 +11,14 @@
 #include <termios.h>
 #include <unistd.h>
 #include <algorithm>
+#include <cstring>
 #include <sys/prctl.h>
 #include <grp.h>
 #include <poll.h>
 #include "android_lmkd.h"
 #include "child_launch_context.h"
+#include "pm_tiny_funcs.h"
+#include "platform/linux/cgroup_fs.h"
 
 namespace pm_tiny {
 
@@ -62,16 +65,42 @@ bool resolve_executable_candidate(const std::string &candidate, std::string &res
     return true;
 }
 
-std::string resolve_executable(const prog_info_t &prog,
-                               const std::vector<std::string> &environment) {
-    char cwd_path[PATH_MAX];
-    if (realpath(prog.work_dir.c_str(), cwd_path) == nullptr) return {};
-    struct stat cwd_info{};
-    if (stat(cwd_path, &cwd_info) != 0 || !S_ISDIR(cwd_info.st_mode)) {
-        errno = ENOTDIR;
-        return {};
+bool resolve_working_directory(const std::string &configured,
+                               std::string &resolved,
+                               std::string &error_message) {
+    char path[PATH_MAX];
+    if (realpath(configured.c_str(), path) == nullptr) {
+        const int error = errno;
+        error_message = "working directory " +
+                        std::string(error == ENOTDIR ? "is not a directory: " :
+                                    error == ENOENT ? "does not exist: " : "cannot be accessed: ") +
+                        configured;
+        if (error != ENOENT && error != ENOTDIR)
+            error_message += ": " + std::string(std::strerror(error));
+        errno = error;
+        return false;
     }
-    const std::string cwd(cwd_path);
+    struct stat info{};
+    if (stat(path, &info) != 0) {
+        const int error = errno;
+        error_message = "working directory cannot be accessed: " + configured + ": " +
+                        std::strerror(error);
+        errno = error;
+        return false;
+    }
+    if (!S_ISDIR(info.st_mode)) {
+        errno = ENOTDIR;
+        error_message = "working directory is not a directory: " + configured;
+        return false;
+    }
+    resolved = path;
+    error_message.clear();
+    return true;
+}
+
+std::string resolve_executable(const prog_info_t &prog,
+                               const std::vector<std::string> &environment,
+                               const std::string &cwd) {
     std::string resolved;
     if (prog.executable.find('/') != std::string::npos) {
         const auto candidate = !prog.executable.empty() && prog.executable[0] == '/'
@@ -93,6 +122,52 @@ std::string resolve_executable(const prog_info_t &prog,
         begin = end + 1;
     }
     return {};
+}
+
+enum class child_launch_stage : int {
+    process_setup = 1,
+    standard_streams = 2,
+    identity = 3,
+    working_directory = 4,
+    executable = 5
+};
+
+struct child_launch_failure {
+    int stage = 0;
+    int error = 0;
+};
+
+ssize_t read_child_launch_failure(int fd, child_launch_failure &failure) {
+    auto *data = reinterpret_cast<unsigned char *>(&failure);
+    std::size_t offset = 0;
+    while (offset < sizeof(failure)) {
+        const ssize_t count = pm_tiny::safe_read(fd, data + offset, sizeof(failure) - offset);
+        if (count < 0) return -1;
+        if (count == 0) {
+            if (offset == 0) return 0;
+            errno = EPROTO;
+            return -1;
+        }
+        offset += static_cast<std::size_t>(count);
+    }
+    return static_cast<ssize_t>(offset);
+}
+
+std::string child_launch_error_message(const prog_info_t &prog,
+                                       const child_launch_failure &failure) {
+    const auto reason = std::string(std::strerror(failure.error));
+    switch (static_cast<child_launch_stage>(failure.stage)) {
+        case child_launch_stage::standard_streams:
+            return "cannot configure standard streams: " + reason;
+        case child_launch_stage::identity:
+            return "cannot switch process identity: " + reason;
+        case child_launch_stage::working_directory:
+            return "cannot enter working directory `" + prog.work_dir + "`: " + reason;
+        case child_launch_stage::executable:
+            return "cannot execute `" + prog.executable + "`: " + reason;
+        default:
+            return "cannot configure child process: " + reason;
+    }
 }
 }
 
@@ -263,6 +338,10 @@ bool pm_tiny_server_t::init_process_tree(const std::string &mode, const std::str
         }
         prog_info->kill_timeout_sec = config.kill_timeout_s;
         prog_info->run_as = config.run_as;
+        prog_info->memory_limit_kb = config.memory_limit_kb;
+        prog_info->memory_threshold_kb = config.memory_threshold_kb;
+        prog_info->memory_threshold_samples = config.memory_threshold_samples;
+        prog_info->memory_check_interval_s = config.memory_check_interval_s;
         return prog_info;
     }
 
@@ -309,6 +388,7 @@ bool pm_tiny_server_t::init_process_tree(const std::string &mode, const std::str
             if (ret != -1) {
                 prog->init_prog_log();
                 prog->activate_pending_log_sessions();
+                record_lifecycle_event(*this, make_prog_event(*prog, pm_tiny::lifecycle_event_kind::start));
             }
             return ret;
         }
@@ -410,7 +490,7 @@ bool pm_tiny_server_t::init_process_tree(const std::string &mode, const std::str
         return save_prog_cfg(prog_cfgs, cfg_path, this->pm_tiny_app_environ_dir);
     }
 
-    bool pm_tiny_server_t::begin_save_proc_to_cfg() {
+    bool pm_tiny_server_t::begin_save_proc_to_cfg(std::string &error) {
         const std::string cfg_path = this->pm_tiny_prog_cfg_file;
         const std::string env_path = this->pm_tiny_app_environ_dir;
         std::vector<prog_cfg_t> prog_cfgs;
@@ -439,12 +519,20 @@ bool pm_tiny_server_t::init_process_tree(const std::string &mode, const std::str
             cfg.restart_reset_after_ms = p->restart_config.reset_after_ms;
             prog_cfgs.push_back(std::move(cfg));
         }
-        return persistence.submit([prog_cfgs = std::move(prog_cfgs), cfg_path, env_path]() {
-            return save_prog_cfg(prog_cfgs, cfg_path, env_path);
-        });
+        if (!validate_prog_cfg_working_directories(prog_cfgs, error)) return false;
+        if (!persistence.submit([prog_cfgs = std::move(prog_cfgs), cfg_path, env_path]() {
+            persistence_result result;
+            result.code = save_prog_cfg(prog_cfgs, cfg_path, env_path, result.message);
+            return result;
+        })) {
+            error = "persistence operation busy";
+            return false;
+        }
+        error.clear();
+        return true;
     }
 
-    bool pm_tiny_server_t::poll_save_proc_to_cfg(int &result) {
+    bool pm_tiny_server_t::poll_save_proc_to_cfg(persistence_result &result) {
         return persistence.poll(result);
     }
 
@@ -530,6 +618,7 @@ bool pm_tiny_server_t::init_process_tree(const std::string &mode, const std::str
 
     int pm_tiny_server_t::real_spawn_prog(pm_tiny::prog_info_t &prog) {
         int tmp_errno;
+        prog.last_start_error.clear();
         passwd_t target_user;
         const bool change_identity = !prog.run_as.empty();
         const bool privileged = geteuid() == 0;
@@ -548,11 +637,31 @@ bool pm_tiny_server_t::init_process_tree(const std::string &mode, const std::str
                 return -1;
             }
         }
+        std::vector<gid_t> target_groups;
+        if (change_identity && privileged) {
+            int count = 16;
+            target_groups.resize(count);
+            if (getgrouplist(target_user.pw_name.c_str(), target_user.pw_gid, target_groups.data(), &count) < 0) {
+                target_groups.resize(count);
+                if (getgrouplist(target_user.pw_name.c_str(), target_user.pw_gid, target_groups.data(), &count) < 0) {
+                    prog.last_start_error = "cannot resolve supplementary groups for " + target_user.pw_name;
+                    errno = EINVAL;
+                    return -1;
+                }
+            }
+            target_groups.resize(count);
+        }
         const auto environment = compose_launch_environment(
             prog.envs, prog.env_vars, nullptr, false);
-        const auto executable = resolve_executable(prog, environment);
+        std::string resolved_cwd;
+        if (!resolve_working_directory(prog.work_dir, resolved_cwd, prog.last_start_error)) {
+            PM_TINY_DLOG_ERROR("cannot start `%s`: %s", prog.name.c_str(), prog.last_start_error.c_str());
+            return -1;
+        }
+        const auto executable = resolve_executable(prog, environment, resolved_cwd);
         if (executable.empty()) {
             errno = ENOENT;
+            prog.last_start_error = "executable does not exist or is not executable: " + prog.executable;
             PM_TINY_DLOG_ERROR("resolve executable `%s` using target PATH failed", prog.executable.c_str());
             return -1;
         }
@@ -591,6 +700,13 @@ bool pm_tiny_server_t::init_process_tree(const std::string &mode, const std::str
         envp.push_back(const_cast<char *>(home_dir_env.c_str()));
         envp.push_back(const_cast<char *>(socket_path.c_str()));
         envp.push_back(const_cast<char *>(uds_an.c_str()));
+        for (const auto &env : environment) envp.push_back(const_cast<char *>(env.c_str()));
+        envp.push_back(nullptr);
+        std::vector<char *> argv;
+        argv.reserve(prog.args.size() + 2);
+        argv.push_back(const_cast<char *>(prog.executable.c_str()));
+        for (const auto &arg : prog.args) argv.push_back(const_cast<char *>(arg.c_str()));
+        argv.push_back(nullptr);
         pid_t pid = fork();
         if (pid < 0) {
             tmp_errno = errno;
@@ -621,6 +737,29 @@ bool pm_tiny_server_t::init_process_tree(const std::string &mode, const std::str
             prog.process_tree_backend = process_tree_mode_name(prog.instance.tree.mode);
             prog.process_tree_degraded = !tree_reason.empty();
             prog.process_tree_degradation_reason = tree_reason;
+            if (prog.memory_limit_kb > 0) {
+                prog.memory_limit_enforced = false;
+                prog.memory_limit_degraded_reason.clear();
+                if (prog.instance.tree.mode == process_tree_mode::cgroup) {
+                    const std::string memory_max_path = prog.instance.tree.cgroup_path + "/memory.max";
+                    std::ofstream memory_max(memory_max_path);
+                    const long long limit_bytes = static_cast<long long>(prog.memory_limit_kb) * 1024LL;
+                    if (memory_max && (memory_max << limit_bytes) && memory_max.flush()) {
+                        prog.memory_limit_enforced = true;
+                        prog.cgroup_oom_kill_baseline = read_cgroup_oom_kill_count(prog.instance.tree.cgroup_path);
+                        PM_TINY_DLOG_INFO("`%s` memory limit %d KiB enforced via cgroup",
+                                          prog.name.c_str(), prog.memory_limit_kb);
+                    } else {
+                        prog.memory_limit_degraded_reason = "failed to write cgroup memory.max";
+                        PM_TINY_DLOG_ERROR("`%s` failed to write `%s`; memory limit degraded to monitoring only",
+                                           prog.name.c_str(), memory_max_path.c_str());
+                    }
+                } else {
+                    prog.memory_limit_degraded_reason = "process_group backend does not support memory limits";
+                    PM_TINY_DLOG_INFO("`%s` memory limit unavailable on process_group backend; monitoring only",
+                                      prog.name.c_str());
+                }
+            }
             ssize_t gate_write = pm_tiny::safe_write(launch.gate[1], "1", 1);
             close(launch.gate[1]); launch.gate[1] = -1;
             if (gate_write != 1) {
@@ -631,7 +770,7 @@ bool pm_tiny_server_t::init_process_tree(const std::string &mode, const std::str
                 prog.instance.reset_failed_start();
                 return -1;
             }
-            int child_errno = 0;
+            child_launch_failure child_failure;
             pollfd exec_poll{launch.exec_status[0], POLLIN | POLLHUP, 0};
             int poll_result;
             do { poll_result = poll(&exec_poll, 1, 10000); } while (poll_result < 0 && errno == EINTR);
@@ -646,7 +785,7 @@ bool pm_tiny_server_t::init_process_tree(const std::string &mode, const std::str
                 return -1;
             }
             ssize_t exec_status = poll_result < 0 ? -1 :
-                pm_tiny::safe_read(launch.exec_status[0], &child_errno, sizeof(child_errno));
+                read_child_launch_failure(launch.exec_status[0], child_failure);
             close(launch.exec_status[0]); launch.exec_status[0] = -1;
             if (exec_status < 0) {
                 const int read_error = errno;
@@ -661,22 +800,12 @@ bool pm_tiny_server_t::init_process_tree(const std::string &mode, const std::str
                 pm_tiny::safe_waitpid(pid, nullptr, 0);
                 this->process_tree->cleanup(prog.instance.tree);
                 prog.instance.reset_failed_start();
-                errno = child_errno;
+                errno = child_failure.error;
+                prog.last_start_error = child_launch_error_message(prog, child_failure);
                 PM_TINY_DLOG_ERROR_ERRNO("`%s` startup fail", prog.name.c_str());
                 return -1;
             }
-            if (!prog.use_pty) {
-                int stderr_fd = -1;
-                launch.release_parent_streams(prog.rpipefd[0], stderr_fd);
-                prog.rpipefd[1] = stderr_fd;
-                int rc = pm_tiny::set_nonblock(prog.rpipefd[0]);
-                if (rc == -1) {
-                    PM_TINY_DLOG_ERROR_ERRNO("fcntl");
-                }
-            } else {
-                int unused_stderr = -1;
-                launch.release_parent_streams(prog.rpipefd[0], unused_stderr);
-            }
+            launch.release_parent_streams(prog.rpipefd[0], prog.rpipefd[1]);
             prog.last_startup_ms = pm_tiny::time::gettime_monotonic_ms();
             prog.heartbeat_action_due_ms = 0;
             if (lmkdFd) {
@@ -686,8 +815,9 @@ bool pm_tiny_server_t::init_process_tree(const std::string &mode, const std::str
         } else {
             launch.close_child_ends();
             const pid_t expected_parent = getppid();
-            auto child_fail = [&](int error) {
-                (void)pm_tiny::safe_write(launch.exec_status[1], &error, sizeof(error));
+            auto child_fail = [&](child_launch_stage stage, int error) {
+                const child_launch_failure failure{static_cast<int>(stage), error};
+                (void)pm_tiny::safe_write(launch.exec_status[1], &failure, sizeof(failure));
                 _exit(112);
             };
             char gate = 0;
@@ -696,7 +826,7 @@ bool pm_tiny_server_t::init_process_tree(const std::string &mode, const std::str
             /* Reset signal handlers that were set by the parent process */
             reset_sighandlers_and_unblock_sigs();
             /* Create a new session and make ourselves the process group leader */
-            if (setsid() == -1) child_fail(errno);
+            if (setsid() == -1) child_fail(child_launch_stage::process_setup, errno);
             if (!prog.use_pty) {
                 int null_fd = open("/dev/null", O_RDWR);
                 dup2(null_fd, STDIN_FILENO);
@@ -714,7 +844,7 @@ bool pm_tiny_server_t::init_process_tree(const std::string &mode, const std::str
                     close(pty_fd);
                     set_sane_term();
                 } else {
-                    child_fail(errno);
+                    child_fail(child_launch_stage::standard_streams, errno);
                 }
             }
             int rc;
@@ -722,30 +852,24 @@ bool pm_tiny_server_t::init_process_tree(const std::string &mode, const std::str
 //            if (rc == -1) {
 //            }
             if (change_identity && privileged) {
-                rc = initgroups(target_user.pw_name.c_str(), target_user.pw_gid);
-                if (rc == -1) child_fail(errno);
+                rc = setgroups(target_groups.size(), target_groups.data());
+                if (rc == -1) child_fail(child_launch_stage::identity, errno);
                 rc = setresgid(target_user.pw_gid, target_user.pw_gid, target_user.pw_gid);
-                if (rc == -1) child_fail(errno);
+                if (rc == -1) child_fail(child_launch_stage::identity, errno);
                 rc = setresuid(target_user.pw_uid, target_user.pw_uid, target_user.pw_uid);
-                if (rc == -1) child_fail(errno);
+                if (rc == -1) child_fail(child_launch_stage::identity, errno);
             }
-            if (prctl(PR_SET_PDEATHSIG, SIGTERM) == -1) child_fail(errno);
-            if (getppid() != expected_parent) child_fail(EPIPE);
+            if (prctl(PR_SET_PDEATHSIG, SIGTERM) == -1)
+                child_fail(child_launch_stage::process_setup, errno);
+            if (getppid() != expected_parent) child_fail(child_launch_stage::process_setup, EPIPE);
             if (!prog.work_dir.empty()) {
                 rc = chdir(prog.work_dir.c_str());
                 if (rc == -1) {
-                    child_fail(errno);
+                    child_fail(child_launch_stage::working_directory, errno);
                 }
             }
-            std::vector<char *> argv;
-            argv.reserve(prog.args.size() + 2);
-            argv.push_back(const_cast<char *>(prog.executable.c_str()));
-            for (const auto &arg : prog.args) argv.push_back(const_cast<char *>(arg.c_str()));
-            argv.push_back(nullptr);
-            for (const auto &env : environment) envp.push_back(const_cast<char *>(env.c_str()));
-            envp.push_back(nullptr);
             execve(executable.c_str(), argv.data(), envp.data());
-            child_fail(errno);
+            child_fail(child_launch_stage::executable, errno);
         }
 
         prog.state = PM_TINY_PROG_STATE_STARTING;
@@ -881,6 +1005,10 @@ bool pm_tiny_server_t::init_process_tree(const std::string &mode, const std::str
         this->dependency_graph_ = std::move(this->reload_config->graph_);
         this->dependency_runtime_.reset(this->dependency_graph_);
         this->reload_config.reset();
+        pm_tiny::lifecycle_event reload_event;
+        reload_event.kind = pm_tiny::lifecycle_event_kind::config_applied;
+        reload_event.detail = "reload";
+        record_lifecycle_event(*this, std::move(reload_event));
     }
 
     bool pm_tiny_server_t::is_reloading() const {

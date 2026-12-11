@@ -17,6 +17,11 @@ CLIENT_BIN="$INSTALL_DIR/bin/pm2"
 for file in "$DAEMON_BIN" "$CLIENT_BIN" "$PROBE_BIN"; do
     [[ -f "$file" ]] || { echo "missing required file: $file" >&2; exit 1; }
 done
+[[ -x "$PROBE_BIN" ]] || {
+    echo "sdk probe is not executable: $PROBE_BIN" >&2
+    echo "build it with scripts/release/build-android-release.sh or pass the exact probe path as argument 3" >&2
+    exit 1
+}
 
 ADB=(adb -s "$SERIAL")
 REMOTE_BASE="/data/local/tmp/pm_tiny_sdk_test_$$"

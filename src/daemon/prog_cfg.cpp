@@ -253,9 +253,45 @@ constexpr std::size_t max_program_count = 4096;
         return os;
     }
 
+    bool validate_prog_cfg_working_directories(const std::vector<prog_cfg_t> &cfgs,
+                                               std::string &error) {
+        for (const auto &cfg : cfgs) {
+            struct stat info{};
+            if (stat(cfg.cwd.c_str(), &info) != 0) {
+                const int saved_errno = errno;
+                error = "Program `" + cfg.name + "` working directory " +
+                        (saved_errno == ENOTDIR ? "is not a directory: " :
+                         saved_errno == ENOENT ? "does not exist: " : "cannot be accessed: ") +
+                        cfg.cwd;
+                if (saved_errno != ENOENT && saved_errno != ENOTDIR)
+                    error += ": " + std::string(std::strerror(saved_errno));
+                return false;
+            }
+            if (!S_ISDIR(info.st_mode)) {
+                error = "Program `" + cfg.name + "` working directory is not a directory: " + cfg.cwd;
+                return false;
+            }
+        }
+        error.clear();
+        return true;
+    }
+
     int save_prog_cfg(const std::vector<prog_cfg_t> &cfgs,
                       const std::string &cfg_path,
                       const std::string &app_environ_dir) {
+        std::string ignored;
+        return save_prog_cfg(cfgs, cfg_path, app_environ_dir, ignored);
+    }
+
+    int save_prog_cfg(const std::vector<prog_cfg_t> &cfgs,
+                      const std::string &cfg_path,
+                      const std::string &app_environ_dir,
+                      std::string &error) {
+        error.clear();
+        if (!validate_prog_cfg_working_directories(cfgs, error)) {
+            PM_TINY_DLOG_ERROR("%s", error.c_str());
+            return -1;
+        }
         apply_test_save_delay();
 //        std::stringstream ss;
         std::vector<std::tuple<std::string, std::string>> f_envs;
@@ -277,6 +313,7 @@ constexpr std::size_t max_program_count = 4096;
         std::string recovery_error;
         if (!recover_prog_cfg_save(cfg_path, app_environ_dir, recovery_error)) {
             PM_TINY_DLOG_ERROR("%s", recovery_error.c_str());
+            error = recovery_error;
             return -1;
         }
         const auto suffix = ".txn." + std::to_string(static_cast<long long>(getpid())) + "." +

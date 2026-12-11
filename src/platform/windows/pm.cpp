@@ -13,6 +13,8 @@
 #include "daemon_config.h"
 #include "daemon_info.h"
 #include "daemon_info_renderer.h"
+#include "lifecycle_event.h"
+#include "events_query.h"
 #include "pm_tiny.h"
 
 #include <iostream>
@@ -21,16 +23,19 @@
 #include <string>
 #include <vector>
 #include <atomic>
+#include <algorithm>
+#include <chrono>
 
 namespace {
 
 std::atomic_bool g_interrupted{false};
-HANDLE g_active_pipe = INVALID_HANDLE_VALUE;
+std::atomic<HANDLE> g_active_pipe{INVALID_HANDLE_VALUE};
 
 BOOL WINAPI cli_ctrl_handler(DWORD type) {
     if (type != CTRL_C_EVENT && type != CTRL_BREAK_EVENT) return FALSE;
     g_interrupted.store(true);
-    if (g_active_pipe != INVALID_HANDLE_VALUE) CancelIoEx(g_active_pipe, nullptr);
+    const auto pipe = g_active_pipe.load();
+    if (pipe != INVALID_HANDLE_VALUE) CancelIoEx(pipe, nullptr);
     return TRUE;
 }
 
@@ -107,33 +112,74 @@ std::wstring resolve_start_executable(const std::string &input, const std::wstri
     return absolute_path(std::wstring(buffer.data(), length));
 }
 
-HANDLE connect_to_pipe() {
+using pm_tiny::cli::wait_deadline;
+
+DWORD remaining_ms(wait_deadline deadline) {
+    if (deadline == wait_deadline::max()) return INFINITE;
+    const auto remaining = deadline - std::chrono::steady_clock::now();
+    if (remaining <= std::chrono::steady_clock::duration::zero()) return 0;
+    return static_cast<DWORD>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        remaining + std::chrono::milliseconds(1)).count());
+}
+
+bool transfer_with_deadline(HANDLE pipe, bool writing, void *buffer, DWORD size,
+                            DWORD &transferred, wait_deadline deadline) {
+    OVERLAPPED operation{};
+    operation.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!operation.hEvent) return false;
+    BOOL ok = FALSE;
+    DWORD error = ERROR_OPERATION_ABORTED;
+    if (!g_interrupted.load() && remaining_ms(deadline) != 0) {
+        ok = writing ? WriteFile(pipe, buffer, size, &transferred, &operation)
+                     : ReadFile(pipe, buffer, size, &transferred, &operation);
+        error = ok ? ERROR_SUCCESS : GetLastError();
+        if (!ok && error == ERROR_IO_PENDING) {
+            const DWORD waited = WaitForSingleObject(operation.hEvent, remaining_ms(deadline));
+            if (waited == WAIT_OBJECT_0) {
+                ok = GetOverlappedResult(pipe, &operation, &transferred, FALSE);
+                error = ok ? ERROR_SUCCESS : GetLastError();
+            } else {
+                error = waited == WAIT_TIMEOUT ? ERROR_TIMEOUT : GetLastError();
+                CancelIoEx(pipe, &operation);
+                GetOverlappedResult(pipe, &operation, &transferred, TRUE);
+            }
+        }
+    }
+    CloseHandle(operation.hEvent);
+    SetLastError(error);
+    return ok != FALSE;
+}
+
+HANDLE connect_to_pipe(wait_deadline deadline) {
     constexpr DWORD kWaitTimeoutMs = 100;
     constexpr int kMaxAttempts = 20;
 
     const auto name = pm_tiny::win::control_pipe_name_wide();
     DWORD last_error = ERROR_FILE_NOT_FOUND;
 
-    for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+    const bool timed = deadline != wait_deadline::max();
+    for (int attempt = 0; attempt < kMaxAttempts && !g_interrupted.load(); ++attempt) {
+        const auto budget = std::min(kWaitTimeoutMs, remaining_ms(deadline));
+        if (budget == 0) { last_error = ERROR_TIMEOUT; break; }
         HANDLE pipe = CreateFileW(name.c_str(),
                                   GENERIC_READ | GENERIC_WRITE,
                                   0,
                                   nullptr,
                                   OPEN_EXISTING,
-                                  0,
+                                  timed ? FILE_FLAG_OVERLAPPED : 0,
                                   nullptr);
         if (pipe != INVALID_HANDLE_VALUE) {
             return pipe;
         }
         last_error = GetLastError();
         if (last_error == ERROR_FILE_NOT_FOUND) {
-            Sleep(kWaitTimeoutMs);
+            Sleep(budget);
             continue;
         }
         if (last_error != ERROR_PIPE_BUSY) {
             break;
         }
-        if (!WaitNamedPipeW(name.c_str(), kWaitTimeoutMs)) {
+        if (!WaitNamedPipeW(name.c_str(), budget)) {
             last_error = GetLastError();
         }
     }
@@ -144,9 +190,12 @@ HANDLE connect_to_pipe() {
 bool send_command(const pm_tiny::cli::parsed_command &command,
                   const pm_tiny::cli::list_render_options *list_options,
                   const pm_tiny::cli::dependency_graph_render_options *graph_options,
-                  pm_tiny::cli::cli_response_result &result) {
-    HANDLE pipe = connect_to_pipe();
+                  pm_tiny::cli::cli_response_result &result,
+                  wait_deadline deadline = wait_deadline::max()) {
+    const bool timed = deadline != wait_deadline::max();
+    HANDLE pipe = connect_to_pipe(deadline);
     if (pipe == INVALID_HANDLE_VALUE) {
+        if (remaining_ms(deadline) == 0 || g_interrupted.load()) return false;
         DWORD error = GetLastError();
         pm_tiny::cli::connection_error_info error_info;
         error_info.endpoint = pm_tiny::win::control_pipe_name();
@@ -200,9 +249,9 @@ bool send_command(const pm_tiny::cli::parsed_command &command,
                 const std::wstring cwd_path(absolute_cwd.data(), cwd_length);
                 const DWORD attributes = GetFileAttributesW(cwd_path.c_str());
                 if (attributes == INVALID_FILE_ATTRIBUTES)
-                    throw std::runtime_error("directory not found: " + command.start.cwd);
+                    throw std::runtime_error("working directory does not exist: " + command.start.cwd);
                 if (!(attributes & FILE_ATTRIBUTE_DIRECTORY))
-                    throw std::runtime_error("not a directory: " + command.start.cwd);
+                    throw std::runtime_error("working directory is not a directory: " + command.start.cwd);
                 start.config.cwd = pm_tiny::win::wide_to_utf8(cwd_path);
             } catch (const std::exception &error) {
                 pm_tiny::win::write_stderr_utf8("pm: invalid --cwd: " + std::string(error.what()) + "\n");
@@ -262,21 +311,28 @@ bool send_command(const pm_tiny::cli::parsed_command &command,
         log_request.mode = command.log_history ? pm_tiny::log_request_mode::history
                                                : pm_tiny::log_request_mode::live;
         pm_tiny::append_program_log_request(request.payload, log_request);
-    } else if (!command.name.empty()) {
+    } else if (command.kind == pm_tiny::cli::command_kind::events) {
+        pm_tiny::append_events_query_request(request.payload, command.events_name,
+                                             command.events_limit, command.events_after_set,
+                                             command.events_after);
+    } else if (command.kind != pm_tiny::cli::command_kind::wait && !command.name.empty()) {
         pm_tiny::fappend_value(request.payload, command.name);
     }
     auto payload = pm_tiny::protocol_encode(request);
 
     DWORD bytes_written = 0;
-    if (!WriteFile(pipe, payload.data(), static_cast<DWORD>(payload.size()), &bytes_written, nullptr)) {
+    const auto wire_size = static_cast<DWORD>(payload.size());
+    const bool wrote = timed ? transfer_with_deadline(pipe, true, payload.data(), wire_size, bytes_written, deadline)
+                             : WriteFile(pipe, payload.data(), wire_size, &bytes_written, nullptr) != FALSE;
+    if (!wrote || bytes_written != wire_size) {
         DWORD error = GetLastError();
-        pm_tiny::win::write_stderr_utf8("Failed to send command (error " +
+        if (remaining_ms(deadline) != 0 && !g_interrupted.load())
+            pm_tiny::win::write_stderr_utf8("Failed to send command (error " +
                                         std::to_string(error) + ").\n");
         g_active_pipe = INVALID_HANDLE_VALUE;
         CloseHandle(pipe);
         return false;
     }
-    FlushFileBuffers(pipe);
 
     try {
         pm_tiny::protocol_decoder decoder;
@@ -284,18 +340,20 @@ bool send_command(const pm_tiny::cli::parsed_command &command,
         bool stream_finished = false;
         constexpr DWORD chunk_size = 16 * 1024;
         std::vector<std::uint8_t> buffer(chunk_size);
-        while (!stream_finished) {
+        while (!g_interrupted.load() && !stream_finished && remaining_ms(deadline) != 0) {
             DWORD bytes_read = 0;
-            const BOOL read_ok = ReadFile(pipe, buffer.data(), chunk_size, &bytes_read, nullptr);
+            const bool read_ok = timed ? transfer_with_deadline(pipe, false, buffer.data(), chunk_size, bytes_read, deadline)
+                                      : ReadFile(pipe, buffer.data(), chunk_size, &bytes_read, nullptr) != FALSE;
             if (!read_ok) {
                 const DWORD error = GetLastError();
+                if (timed && error == ERROR_TIMEOUT) break;
                 if (error == ERROR_OPERATION_ABORTED && g_interrupted.load()) break;
                 if (error == ERROR_BROKEN_PIPE || error == ERROR_PIPE_NOT_CONNECTED || error == ERROR_NO_DATA) break;
                 throw std::runtime_error("named pipe read failed: " + std::to_string(error));
             }
             if (bytes_read == 0) continue;
             decoder.feed(buffer.data(), bytes_read);
-            while (!decoder.empty()) {
+            while (!g_interrupted.load() && !decoder.empty()) {
                 auto message = decoder.pop();
                 if (message.flags & pm_tiny::protocol_flag_stream) {
                     if (!received_response || stream_finished)
@@ -339,7 +397,7 @@ bool send_command(const pm_tiny::cli::parsed_command &command,
         if (result.stream_expected && !stream_finished)
             throw pm_tiny::protocol_error("stream ended before final chunk");
     } catch (const std::exception &ex) {
-        if (!g_interrupted.load())
+        if (!g_interrupted.load() && remaining_ms(deadline) != 0)
             pm_tiny::win::write_stderr_utf8("Invalid response from pm_tiny: " + std::string(ex.what()) + "\n");
         g_active_pipe = INVALID_HANDLE_VALUE;
         CloseHandle(pipe);
@@ -410,10 +468,39 @@ int wmain(int argc, wchar_t *wide_argv[]) {
     auto graph_options = parsed.command.graph_options;
     if (is_graph) graph_options.stdout_is_tty = pm_tiny::cli::stdout_supports_color();
     pm_tiny::cli::cli_response_result result;
-    if (!send_command(parsed.command,
-                      is_list ? &list_options : nullptr,
-                      is_graph ? &graph_options : nullptr,
-                      result)) {
+    bool command_sent = false;
+    if (parsed.command.kind == pm_tiny::cli::command_kind::wait) {
+        const auto wait = pm_tiny::cli::execute_wait(
+            parsed.command,
+            [&](wait_deadline deadline, std::vector<pm_tiny::process_list_entry> &entries, std::string &error) {
+                if (!send_command(parsed.command, nullptr, nullptr, result, deadline)) return false;
+                if (!result.success) {
+                    error = result.stderr_text;
+                    return false;
+                }
+                entries = std::move(result.process_entries);
+                return true;
+            },
+            [](std::int32_t delay_ms) { Sleep(static_cast<DWORD>(delay_ms)); },
+            []() { return g_interrupted.load(); });
+        if (wait.state == pm_tiny::cli::wait_execution_state::interrupted) return 130;
+        if (wait.state == pm_tiny::cli::wait_execution_state::request_failed) {
+            if (!wait.error.empty()) pm_tiny::win::write_stderr_utf8(wait.error);
+            return EXIT_FAILURE;
+        }
+        result.success = wait.state == pm_tiny::cli::wait_execution_state::reached;
+        auto &output = result.success || parsed.command.wait_json
+            ? result.stdout_text : result.stderr_text;
+        output = pm_tiny::cli::render_wait_result(
+            parsed.command, wait.progress, wait.elapsed_ms, result.success);
+        command_sent = true;
+    } else {
+        command_sent = send_command(parsed.command,
+                                    is_list ? &list_options : nullptr,
+                                    is_graph ? &graph_options : nullptr,
+                                    result);
+    }
+    if (!command_sent) {
         return g_interrupted.load() ? 130 : EXIT_FAILURE;
     }
     if (!result.stderr_text.empty()) pm_tiny::win::write_stderr_utf8(result.stderr_text);

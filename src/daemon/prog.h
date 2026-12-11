@@ -43,13 +43,16 @@
 #include "dependency_graph.h"
 #include "pm_tiny_enum.h"
 #include "restart_policy.h"
+#include "memory_monitor.h"
+#include "runtime_snapshot.h"
+#include <deque>
 #include <unordered_map>
 #include <unordered_set>
 #include "pm_tiny_utility.h"
 #include "platform/linux/process_tree_controller.h"
 #include "core/termination_job.h"
 #include "program_log.h"
-#include "rotating_log_writer.h"
+#include "async_file_log.h"
 namespace pm_tiny {
     struct managed_process_instance {
         uint64_t generation = 0;
@@ -110,14 +113,14 @@ namespace pm_tiny {
         std::string name;
         std::string logfile[2];
         std::string work_dir;
-        std::unique_ptr<rotating_log_writer> log_writers[2];
+        std::string last_start_error;
+        std::unique_ptr<async_file_log> log_writer;
         log_mode_t log_mode = log_mode_t::split;
         std::string log_dir;
         std::string log_file_name;
         int log_max_size_kb = 4096;
         int log_archive_count = 3;
         bounded_log_tail log_tail;
-        log_sink_health log_health;
         int64_t moniter_duration_threshold = 60 * 1000L;
         int64_t min_lifetime_threshold = 100L;
         int moniter_duration_max_dead_count = -1;
@@ -146,8 +149,17 @@ namespace pm_tiny {
         bool process_tree_degraded = false;
         std::string process_tree_degradation_reason;
         std::string config_source = "file";
+        int memory_limit_kb = 0;
+        int memory_threshold_kb = 0;
+        int memory_threshold_samples = 3;
+        int memory_check_interval_s = 10;
+        memory_monitor_state memory_state;
+        std::deque<crash_record> crash_history;
+        bool memory_limit_enforced = false;
+        std::string memory_limit_degraded_reason;
+        long long cgroup_oom_kill_baseline = -1;
 
-        std::vector<session_t *> sessions;
+        std::list<session_t *> sessions;
         std::vector<std::weak_ptr<session_t>> pending_log_sessions;
 
         std::vector<generation_task> kill_pendingtasks;
@@ -175,7 +187,7 @@ namespace pm_tiny {
 
         void init_prog_log();
 
-        void read_pipe(int i, int killed = 0);
+        void read_pipe(int i, std::size_t budget = live_log_chunk_limit);
 
         std::string remove_ANSI_escape_code(const std::string &text);
 
@@ -183,7 +195,7 @@ namespace pm_tiny {
 
         bool remove_session(session_t *session);
 
-        void write_msg_to_sessions(int msg_type, const std::string &msg_content);
+        void write_live_log_to_sessions(const std::string &msg_content);
 
         void write_cache_log_to_session(session_t *session);
 

@@ -126,7 +126,7 @@ std::wstring resolve_working_directory(const std::string &cwd) {
     const auto resolved = absolute_path(cwd.empty() ? std::wstring(L".") : utf8_to_wide(cwd));
     const DWORD attributes = GetFileAttributesW(resolved.c_str());
     if (attributes == INVALID_FILE_ATTRIBUTES)
-        throw std::runtime_error("working directory not found: " + cwd);
+        throw std::runtime_error("working directory does not exist: " + cwd);
     if (!(attributes & FILE_ATTRIBUTE_DIRECTORY))
         throw std::runtime_error("working directory is not a directory: " + cwd);
     return resolved;
@@ -215,12 +215,12 @@ ProcessHandle &ProcessHandle::operator=(ProcessHandle &&other) noexcept {
         job = other.job;
         for (int i = 0; i < 2; ++i) {
             pipe_read[i] = other.pipe_read[i];
-            log_writers[i] = std::move(other.log_writers[i]);
             log_pipe_eof[i] = other.log_pipe_eof[i];
             watched_log_generation[i] = other.watched_log_generation[i];
         }
         log_tail = std::move(other.log_tail);
-        log_health = std::move(other.log_health);
+        log_writer = std::move(other.log_writer);
+        log_drain_due_ms = other.log_drain_due_ms;
         log_paths = std::move(other.log_paths);
         disable_restart = other.disable_restart;
         ready = other.ready;
@@ -243,6 +243,8 @@ ProcessHandle &ProcessHandle::operator=(ProcessHandle &&other) noexcept {
         restart_due_ms = other.restart_due_ms;
         restart_state = std::move(other.restart_state);
         config_source = std::move(other.config_source);
+        memory_state = other.memory_state;
+        crash_history = other.crash_history;
 
         other.proc_info = PROCESS_INFORMATION{};
         other.has_process = false;
@@ -273,17 +275,16 @@ ProcessHandle &ProcessHandle::operator=(ProcessHandle &&other) noexcept {
         other.restart_due_ms = 0;
         other.restart_state.reset();
         other.config_source = "file";
+        other.memory_state = memory_monitor_state{};
+        other.crash_history.clear();
     }
     return *this;
 }
 
 void ProcessHandle::reset() {
     poll_program_log(*this);
-    for (int i = 0; i < 2; ++i) {
-        if (log_writers[i]) { std::string ignored; log_writers[i]->flush(ignored); }
-        log_writers[i].reset();
-        close_handle_safe(pipe_read[i]);
-    }
+    if (log_writer && has_process) log_writer->finish();
+    for (auto &pipe : pipe_read) close_handle_safe(pipe);
     close_handle_safe(job);
     if (has_process) {
         close_handle_safe(proc_info.hThread);
@@ -299,6 +300,7 @@ void ProcessHandle::reset() {
     completion_action = CompletionAction::automatic;
     termination_exit_code = 0;
     log_pipe_eof[0] = log_pipe_eof[1] = false;
+    log_drain_due_ms = 0;
     watched_log_generation[0] = watched_log_generation[1] = 0;
     watched_generation = 0;
     root_exit_observed = false;
@@ -338,7 +340,12 @@ bool launch_program(ProcessHandle &handle, std::string &error_message) {
         return false;
     }
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION job_info{};
-    job_info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        job_info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (handle.config.memory_limit_kb > 0) {
+        job_info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
+        job_info.JobMemoryLimit =
+            static_cast<SIZE_T>(handle.config.memory_limit_kb) * 1024U;
+    }
     if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &job_info, sizeof(job_info))) {
         const auto last_error = GetLastError();
         close_handle_safe(job);
@@ -463,18 +470,10 @@ bool launch_program(ProcessHandle &handle, std::string &error_message) {
                                             : handle.config.log_dir,
                                         handle.config.name, handle.config.log_mode,
                                         handle.config.log_file_name);
-    handle.log_health.reset();
-    for (std::size_t i = 0; i < handle.log_paths.size(); ++i) {
-        handle.log_writers[i].reset(new rotating_log_writer(
-            handle.log_paths[i], static_cast<std::size_t>(handle.config.log_max_size_kb) * 1024U,
-            handle.config.log_archive_count));
-        std::string log_error;
-        if (!handle.log_writers[i]->open(log_error)) {
-            handle.log_writers[i].reset();
-            handle.log_health.record_failure(monotonic_millis(), 0, log_error);
-            daemon_log_message(daemon_log_level_t::error, "Program `" + handle.config.name + "` log degraded: " + log_error);
-        }
-    }
+    handle.log_writer = std::make_unique<async_file_log>(
+        handle.log_paths, static_cast<std::size_t>(handle.config.log_max_size_kb) * 1024U,
+        handle.config.log_archive_count);
+    handle.log_writer->open();
     handle.disable_restart = false;
     handle.termination = termination_job{};
     handle.completion_action = CompletionAction::automatic;
@@ -489,7 +488,9 @@ bool launch_program(ProcessHandle &handle, std::string &error_message) {
 }
 
 void poll_program_log(ProcessHandle &handle) {
-    for (int stream = 0; stream < 2; ++stream) for (;;) {
+    for (int stream = 0; stream < 2; ++stream) {
+        std::size_t remaining = live_log_chunk_limit;
+        while (remaining > 0) {
         if (handle.pipe_read[stream] == nullptr || handle.pipe_read[stream] == INVALID_HANDLE_VALUE ||
             handle.log_pipe_eof[stream]) break;
         DWORD available = 0;
@@ -499,59 +500,26 @@ void poll_program_log(ProcessHandle &handle) {
             break;
         }
         if (available == 0) break;
-        std::vector<char> buffer(std::min<DWORD>(available, 16 * 1024));
+        char buffer[16 * 1024];
+        const auto requested = static_cast<DWORD>(std::min<std::size_t>(available, std::min(remaining, sizeof(buffer))));
         DWORD bytes_read = 0;
-        if (!ReadFile(handle.pipe_read[stream], buffer.data(), static_cast<DWORD>(buffer.size()), &bytes_read, nullptr) ||
+        if (!ReadFile(handle.pipe_read[stream], buffer, requested, &bytes_read, nullptr) ||
             bytes_read == 0) {
             handle.log_pipe_eof[stream] = true;
             break;
         }
-        append_program_log(handle, stream, buffer.data(), bytes_read);
+        append_program_log(handle, stream, buffer, bytes_read);
+        remaining -= bytes_read;
+        }
     }
 }
 
 void append_program_log(ProcessHandle &handle, int stream_index, const char *data, std::size_t size) {
     if (data == nullptr || size == 0) return;
     handle.log_tail.append(data, size);
-    const int writer_index = handle.config.log_mode == log_mode_t::combined ? 0 : stream_index;
-    const auto now = monotonic_millis();
-    if (!handle.log_writers[writer_index] && (!handle.log_health.degraded || handle.log_health.retry_ready(now))) {
-        handle.log_writers[writer_index].reset(new rotating_log_writer(
-            handle.log_paths[writer_index], static_cast<std::size_t>(handle.config.log_max_size_kb) * 1024U,
-            handle.config.log_archive_count));
-        std::string open_error;
-        if (!handle.log_writers[writer_index]->open(open_error)) {
-            handle.log_writers[writer_index].reset();
-            handle.log_health.record_failure(now, size, open_error);
-            return;
-        }
-        const int writer_count = handle.config.log_mode == log_mode_t::combined ? 1 : 2;
-        for (int i = 0; i < writer_count; ++i) {
-            if (handle.log_writers[i]) continue;
-            handle.log_writers[i].reset(new rotating_log_writer(
-                handle.log_paths[i], static_cast<std::size_t>(handle.config.log_max_size_kb) * 1024U,
-                handle.config.log_archive_count));
-            std::string sibling_error;
-            if (!handle.log_writers[i]->open(sibling_error)) {
-                handle.log_writers[i].reset();
-                handle.log_health.record_failure(now, 0, sibling_error);
-            }
-        }
-        bool all_writers_open = true;
-        for (int i = 0; i < writer_count; ++i)
-            all_writers_open = all_writers_open && !!handle.log_writers[i];
-        if (handle.log_health.degraded && all_writers_open) {
-            daemon_log_message(daemon_log_level_t::info, "Program `" + handle.config.name + "` log recovered.");
-            handle.log_health.record_recovery();
-        }
-    }
-    if (!handle.log_writers[writer_index]) { handle.log_health.dropped_bytes += size; return; }
-    std::string error;
-    if (!handle.log_writers[writer_index]->append(data, size, error)) {
-        handle.log_writers[writer_index].reset();
-        const bool changed = !handle.log_health.degraded || handle.log_health.last_error != error;
-        handle.log_health.record_failure(now, size, error);
-        if (changed) daemon_log_message(daemon_log_level_t::error, "Program `" + handle.config.name + "` log degraded: " + error);
+    if (handle.log_writer) {
+        const auto index = handle.config.log_mode == log_mode_t::combined ? 0 : stream_index;
+        handle.log_writer->append(index, std::string(data, size));
     }
 }
 
@@ -623,6 +591,14 @@ std::vector<std::string> schedule_dependency_launch(std::vector<ProcessHandle> &
             continue;
         }
         state.dependencies.mark_starting(name);
+        {
+            lifecycle_event started_event;
+            started_event.kind = lifecycle_event_kind::start;
+            started_event.name = found->config.name;
+            started_event.generation = found->generation;
+            started_event.time_unix_ms = current_unix_time_millis();
+            state.events.record(std::move(started_event));
+        }
         if (found->config.start_timeout == 0) {
             found->ready = true;
             const auto unlocked = state.dependencies.mark_ready(name);

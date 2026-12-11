@@ -21,6 +21,7 @@ struct daemon_log_config_t {
     int archive_count = 3;
     bool mirror_console = true;
     daemon_log_level_t minimum_level = daemon_log_level_t::info;
+    bool background_io = false;
 };
 
 struct daemon_log_snapshot_t {

@@ -272,6 +272,19 @@ ProgCfgParseResult parse_prog_cfg_yaml_node(const YAML::Node &node, prog_cfg_t &
         return result;
     }
 
+    if (!read_optional_int(node, "memory_limit_kb", parsed.memory_limit_kb, result, parsed.name) ||
+        !read_optional_int(node, "memory_threshold_kb", parsed.memory_threshold_kb, result, parsed.name) ||
+        !read_optional_int(node, "memory_threshold_samples", parsed.memory_threshold_samples, result, parsed.name) ||
+        !read_optional_int(node, "memory_check_interval_s", parsed.memory_check_interval_s, result, parsed.name)) {
+        return result;
+    }
+    if (!validate_range(parsed.memory_limit_kb, 0, 1073741824, "memory_limit_kb", result, parsed.name) ||
+        !validate_range(parsed.memory_threshold_kb, 0, 1073741824, "memory_threshold_kb", result, parsed.name) ||
+        !validate_range(parsed.memory_threshold_samples, 1, 1000, "memory_threshold_samples", result, parsed.name) ||
+        !validate_range(parsed.memory_check_interval_s, 1, 3600, "memory_check_interval_s", result, parsed.name)) {
+        return result;
+    }
+
     if (auto daemon_node = node["daemon"]) {
         try {
             parsed.daemon = daemon_node.as<bool>();
@@ -387,6 +400,10 @@ YAML::Node serialize_prog_cfg_yaml_node(const prog_cfg_t &cfg,
     node["restart_window_ms"] = cfg.restart_window_ms;
     node["restart_max_attempts"] = cfg.restart_max_attempts;
     node["restart_reset_after_ms"] = cfg.restart_reset_after_ms;
+    node["memory_limit_kb"] = cfg.memory_limit_kb;
+    node["memory_threshold_kb"] = cfg.memory_threshold_kb;
+    node["memory_threshold_samples"] = cfg.memory_threshold_samples;
+    node["memory_check_interval_s"] = cfg.memory_check_interval_s;
     return node;
 }
 

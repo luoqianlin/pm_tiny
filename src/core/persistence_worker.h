@@ -3,9 +3,15 @@
 
 #include <functional>
 #include <mutex>
+#include <string>
 #include <thread>
 
 namespace pm_tiny {
+
+struct persistence_result {
+    int code = -1;
+    std::string message;
+};
 
 class persistence_worker {
 public:
@@ -15,8 +21,8 @@ public:
     persistence_worker(const persistence_worker &) = delete;
     persistence_worker &operator=(const persistence_worker &) = delete;
 
-    bool submit(std::function<int()> task);
-    bool poll(int &result);
+    bool submit(std::function<persistence_result()> task);
+    bool poll(persistence_result &result);
     bool busy() const;
     void wait();
 
@@ -25,7 +31,7 @@ private:
     std::thread thread_;
     bool running_ = false;
     bool completed_ = false;
-    int result_ = -1;
+    persistence_result result_;
 };
 
 } // namespace pm_tiny

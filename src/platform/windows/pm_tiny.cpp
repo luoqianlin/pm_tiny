@@ -20,6 +20,7 @@
 
 #include <windows.h>
 #include <shlobj.h>
+#include <psapi.h>
 
 namespace {
 
@@ -178,6 +179,7 @@ int run_daemon(const pm_tiny::daemon_cli_options &options) {
     log_config.mirror_console = !options.service;
     log_config.minimum_level = minimum_level;
     std::string log_error_message;
+    log_config.background_io = true;
     pm_tiny::configure_daemon_log(log_config, log_error_message);
     auto cfg_result = pm_tiny::win::load_program_configs(daemon_config.program_config_file,
                                                          daemon_config.app_environ_dir);
@@ -220,6 +222,20 @@ int run_daemon(const pm_tiny::daemon_cli_options &options) {
     }
     if (options.service) report_service_status(SERVICE_RUNNING, NO_ERROR, 0);
 
+    {
+        const std::string events_path = daemon_config.home_dir + "\\events.jsonl";
+        runtime_state.events_writer = std::make_unique<pm_tiny::async_file_log>(
+            std::vector<std::string>{events_path}, 1024 * 1024, 2, pm_tiny::file_log_kind::events);
+        std::string events_error;
+        if (!runtime_state.events_writer->open_at_startup(events_error)) {
+            log_error("Open events log failed: " + events_error);
+        }
+        auto *events_sink = runtime_state.events_writer.get();
+        runtime_state.events.set_line_sink([events_sink](const std::string &line, std::string &) {
+            events_sink->append(0, line + '\n');
+            return true;
+        });
+    }
     if (has_initial_programs) {
         const auto failures = pm_tiny::win::schedule_dependency_launch(
             processes, runtime_state, runtime_state.dependencies.request_all());
@@ -230,6 +246,7 @@ int run_daemon(const pm_tiny::daemon_cli_options &options) {
     while (true) {
         control_server.poll();
         bool shutdown_complete = false;
+        unsigned long long next_log_drain_due_ms = 0;
         {
             const auto now_ms = pm_tiny::win::monotonic_millis();
             const auto lifecycle_plan = plan_process_lifecycle(
@@ -260,8 +277,9 @@ int run_daemon(const pm_tiny::daemon_cli_options &options) {
                     if (!pm_tiny::win::request_program_termination(
                             *iter, pm_tiny::win::CompletionAction::remove, 0, error)) {
                         log_error("Failed to stop `" + iter->config.name + "`: " + error);
-                    } else if (!error.empty()) {
-                        pm_tiny::win::write_stderr_utf8("[WARN] " + iter->config.name + ": " + error + "\n");
+                        } else if (!error.empty()) {
+                            pm_tiny::daemon_log_message(pm_tiny::daemon_log_level_t::warn,
+                                "[" + iter->config.name + "] " + error);
                     }
                 }
             }
@@ -276,6 +294,14 @@ int run_daemon(const pm_tiny::daemon_cli_options &options) {
                         std::string launch_error;
                         if (pm_tiny::win::launch_program(proc, launch_error)) {
                             runtime_state.dependencies.mark_starting(proc.config.name);
+                            {
+                                pm_tiny::lifecycle_event started_event;
+                                started_event.kind = pm_tiny::lifecycle_event_kind::start;
+                                started_event.name = proc.config.name;
+                                started_event.generation = proc.generation;
+                                started_event.time_unix_ms = pm_tiny::current_unix_time_millis();
+                                runtime_state.events.record(std::move(started_event));
+                            }
                             if (proc.config.start_timeout == 0) {
                                 proc.ready = true;
                                 const auto failures = pm_tiny::win::schedule_dependency_launch(
@@ -300,6 +326,54 @@ int run_daemon(const pm_tiny::daemon_cli_options &options) {
                 const bool root_status_ok = proc.root_exit_observed;
                 const bool root_active = !proc.root_exit_observed;
                 const auto timeout = timeout_events.find(proc.config.name);
+                if (root_active && !shutdown_scheduled &&
+                    (proc.config.memory_threshold_kb > 0 || proc.config.memory_limit_kb > 0) &&
+                    now_ms >= static_cast<unsigned long long>(proc.memory_state.next_sample_due_ms)) {
+                    PROCESS_MEMORY_COUNTERS memory_counters{};
+                    memory_counters.cb = sizeof(memory_counters);
+                    std::int64_t rss_kib = -1;
+                    if (GetProcessMemoryInfo(proc.proc_info.hProcess, &memory_counters,
+                                             sizeof(memory_counters))) {
+                        rss_kib = static_cast<std::int64_t>(memory_counters.WorkingSetSize / 1024ULL);
+                    }
+                    pm_tiny::memory_monitor_config monitor_config;
+                    monitor_config.threshold_kib = proc.config.memory_threshold_kb;
+                    monitor_config.required_samples = proc.config.memory_threshold_samples;
+                    monitor_config.interval_ms =
+                        static_cast<std::int64_t>(std::max(1, proc.config.memory_check_interval_s)) * 1000;
+                    if (pm_tiny::memory_monitor_sample(monitor_config, proc.memory_state, proc.generation,
+                                                       static_cast<std::int64_t>(now_ms), rss_kib)) {
+                        log_info("Program `" + proc.config.name + "` RSS " + std::to_string(rss_kib) +
+                                 " KiB exceeded threshold " + std::to_string(proc.config.memory_threshold_kb) +
+                                 " KiB for " + std::to_string(proc.config.memory_threshold_samples) +
+                                 " consecutive samples.");
+                        pm_tiny::lifecycle_event breach_event;
+                        breach_event.kind = pm_tiny::lifecycle_event_kind::memory_breach;
+                        breach_event.name = proc.config.name;
+                        breach_event.generation = proc.generation;
+                        breach_event.value_kib = rss_kib;
+                        breach_event.detail = "threshold_kib=" + std::to_string(proc.config.memory_threshold_kb);
+                        breach_event.time_unix_ms = pm_tiny::current_unix_time_millis();
+                        runtime_state.events.record(std::move(breach_event));
+                        if (proc.config.failure_action == pm_tiny::failure_action_t::RESTART) {
+                            std::string terminate_error;
+                            if (!pm_tiny::win::request_program_termination(
+                                    proc, pm_tiny::win::CompletionAction::failure_restart, 1,
+                                    terminate_error)) {
+                                log_error(terminate_error);
+                            } else if (!terminate_error.empty()) {
+                                pm_tiny::daemon_log_message(pm_tiny::daemon_log_level_t::warn,
+                                    "[" + proc.config.name + "] " + terminate_error);
+                            }
+                        } else if (proc.config.failure_action == pm_tiny::failure_action_t::REBOOT) {
+                            log_error("Program `" + proc.config.name +
+                                      "` requested unsupported Windows memory breach reboot.");
+                        } else {
+                            log_info("Program `" + proc.config.name +
+                                     "` memory breach ignored because failure_action is skip.");
+                        }
+                    }
+                }
                 if (root_active && timeout != timeout_events.end() &&
                     timeout->second.generation == proc.generation) {
                     const auto timeout_name = timeout->second.kind == pm_tiny::lifecycle_timeout_kind::startup
@@ -310,6 +384,14 @@ int run_daemon(const pm_tiny::daemon_cli_options &options) {
                         proc.ready = true;
                         proc.last_tick_ms = now_ms;
                         proc.heartbeat_action_due_ms = 0;
+                        {
+                            pm_tiny::lifecycle_event ready_event;
+                            ready_event.kind = pm_tiny::lifecycle_event_kind::ready;
+                            ready_event.name = proc.config.name;
+                            ready_event.generation = proc.generation;
+                            ready_event.time_unix_ms = pm_tiny::current_unix_time_millis();
+                            runtime_state.events.record(std::move(ready_event));
+                        }
                         const auto failures = pm_tiny::win::schedule_dependency_launch(
                             processes, runtime_state, runtime_state.dependencies.mark_ready(proc.config.name));
                         for (const auto &failure : failures)
@@ -322,14 +404,26 @@ int run_daemon(const pm_tiny::daemon_cli_options &options) {
                     } else if (timeout->second.action == pm_tiny::lifecycle_timeout_action::restart) {
                         log_info("Program `" + proc.config.name + "` " + timeout_name +
                                  " timeout restart requested.");
+                        {
+                            pm_tiny::lifecycle_event timeout_event;
+                            timeout_event.kind =
+                                timeout->second.kind == pm_tiny::lifecycle_timeout_kind::startup
+                                    ? pm_tiny::lifecycle_event_kind::start_timeout
+                                    : pm_tiny::lifecycle_event_kind::heartbeat_timeout;
+                            timeout_event.name = proc.config.name;
+                            timeout_event.generation = proc.generation;
+                            timeout_event.detail = "restart";
+                            timeout_event.time_unix_ms = pm_tiny::current_unix_time_millis();
+                            runtime_state.events.record(std::move(timeout_event));
+                        }
                         std::string terminate_error;
                         if (!pm_tiny::win::request_program_termination(
                                 proc, pm_tiny::win::CompletionAction::failure_restart, 1,
                                 terminate_error)) {
                             log_error(terminate_error);
                         } else if (!terminate_error.empty()) {
-                            pm_tiny::win::write_stderr_utf8(
-                                "[WARN] " + proc.config.name + ": " + terminate_error + "\n");
+                            pm_tiny::daemon_log_message(pm_tiny::daemon_log_level_t::warn,
+                                "[" + proc.config.name + "] " + terminate_error);
                         }
                     } else {
                         log_error("Program `" + proc.config.name + "` requested unsupported Windows " +
@@ -349,10 +443,10 @@ int run_daemon(const pm_tiny::daemon_cli_options &options) {
                 if ((phase_before_poll == pm_tiny::termination_phase::term_requested ||
                      phase_before_poll == pm_tiny::termination_phase::tree_draining) &&
                     proc.termination.phase() == pm_tiny::termination_phase::force_kill_requested) {
-                    pm_tiny::win::write_stderr_utf8(
-                        "[WARN] Program `" + proc.config.name + "` generation " +
+                    pm_tiny::daemon_log_message(pm_tiny::daemon_log_level_t::warn,
+                        "Program `" + proc.config.name + "` generation " +
                         std::to_string(proc.generation) +
-                        " exceeded kill_timeout; forced Job Object termination.\n");
+                        " exceeded kill_timeout; forced Job Object termination.");
                 }
                 if (!root_active && !tree_empty && proc.termination.phase() == pm_tiny::termination_phase::none) {
                     std::string terminate_error;
@@ -373,8 +467,17 @@ int run_daemon(const pm_tiny::daemon_cli_options &options) {
                 const bool logs_eof = proc.log_pipe_eof[0] &&
                     (proc.config.log_mode != pm_tiny::log_mode_t::split || proc.log_pipe_eof[1]);
                 if (!logs_eof) {
-                    ++it;
-                    continue;
+                    constexpr unsigned long long log_drain_timeout_ms = 1000;
+                    if (!proc.log_drain_due_ms) proc.log_drain_due_ms = now_ms + log_drain_timeout_ms;
+                    if (now_ms < proc.log_drain_due_ms) {
+                        if (!next_log_drain_due_ms || proc.log_drain_due_ms < next_log_drain_due_ms)
+                            next_log_drain_due_ms = proc.log_drain_due_ms;
+                        ++it;
+                        continue;
+                    }
+                    control_server.close_process_logs(proc.config.name, proc.generation);
+                    pm_tiny::daemon_log_message(pm_tiny::daemon_log_level_t::warn,
+                        "Timed out draining log pipes for `" + proc.config.name + "`.");
                 }
 
                 const auto completed_generation = proc.generation;
@@ -384,6 +487,44 @@ int run_daemon(const pm_tiny::daemon_cli_options &options) {
                 const auto completed_runtime_ms = proc.launch_time_ms > 0 ? now_ms - proc.launch_time_ms : 0;
                 const bool automatic_restart = completion_action == pm_tiny::win::CompletionAction::automatic &&
                                                proc.config.daemon && !proc.disable_restart;
+                {
+                    pm_tiny::crash_record record;
+                    record.time_unix_ms = pm_tiny::current_unix_time_millis();
+                    record.generation = completed_generation;
+                    record.reason = pm_tiny::exit_reason_t::exited;
+                    record.code = root_status_ok ? static_cast<std::int32_t>(root_exit_code) : -1;
+                    record.uptime_ms = static_cast<std::int64_t>(completed_runtime_ms);
+                    record.restart_count = proc.restart_count;
+                    if (proc.config.memory_limit_kb > 0 && record.code != 0 &&
+                        completion_action == pm_tiny::win::CompletionAction::automatic) {
+                        record.annotation = "suspected memory-limit termination";
+                    }
+                    proc.crash_history.push_back(record);
+                    while (proc.crash_history.size() > pm_tiny::crash_history_capacity) {
+                        proc.crash_history.pop_front();
+                    }
+                    pm_tiny::lifecycle_event exit_event;
+                    exit_event.kind = pm_tiny::lifecycle_event_kind::exit;
+                    exit_event.name = completed_name;
+                    exit_event.generation = completed_generation;
+                    exit_event.code = record.code;
+                    exit_event.uptime_ms = record.uptime_ms;
+                    exit_event.restart_count = record.restart_count;
+                    exit_event.detail = "exited";
+                    if (!record.annotation.empty()) exit_event.detail += ":" + record.annotation;
+                    exit_event.time_unix_ms = record.time_unix_ms;
+                    runtime_state.events.record(std::move(exit_event));
+                    if (!record.annotation.empty()) {
+                        pm_tiny::lifecycle_event oom_event;
+                        oom_event.kind = pm_tiny::lifecycle_event_kind::memory_limit_oom;
+                        oom_event.name = completed_name;
+                        oom_event.generation = completed_generation;
+                        oom_event.code = record.code;
+                        oom_event.detail = "job object memory limit";
+                        oom_event.time_unix_ms = record.time_unix_ms;
+                        runtime_state.events.record(std::move(oom_event));
+                    }
+                }
                 const bool failure_restart = completion_action ==
                     pm_tiny::win::CompletionAction::failure_restart;
                 const bool should_restart = !shutdown_scheduled && !runtime_state.reload_pending &&
@@ -411,6 +552,22 @@ int run_daemon(const pm_tiny::daemon_cli_options &options) {
                         config.reset_after_ms = proc.config.restart_reset_after_ms;
                         const auto decision = pm_tiny::plan_automatic_restart(
                             config, proc.restart_state, now_ms, completed_runtime_ms);
+                        {
+                            pm_tiny::lifecycle_event restart_event;
+                            restart_event.kind = decision.restart
+                                ? pm_tiny::lifecycle_event_kind::restart_scheduled
+                                : pm_tiny::lifecycle_event_kind::restart_suppressed;
+                            restart_event.name = proc.config.name;
+                            restart_event.generation = completed_generation;
+                            if (decision.restart) {
+                                restart_event.detail = "delay_ms=" + std::to_string(decision.delay_ms) +
+                                    ",attempt=" + std::to_string(decision.attempts_in_window);
+                            } else {
+                                restart_event.detail = pm_tiny::restart_attempt_limit_reason;
+                            }
+                            restart_event.time_unix_ms = pm_tiny::current_unix_time_millis();
+                            runtime_state.events.record(std::move(restart_event));
+                        }
                         proc.restart_pending = decision.restart;
                         proc.restart_due_ms = decision.restart
                             ? now_ms + static_cast<unsigned long long>(decision.delay_ms) : 0;
@@ -464,15 +621,27 @@ int run_daemon(const pm_tiny::daemon_cli_options &options) {
                 }
                 runtime_state.reload_programs.clear();
                 runtime_state.reload_pending = false;
+                {
+                    pm_tiny::lifecycle_event reload_event;
+                    reload_event.kind = pm_tiny::lifecycle_event_kind::config_applied;
+                    reload_event.detail = "reload";
+                    reload_event.time_unix_ms = pm_tiny::current_unix_time_millis();
+                    runtime_state.events.record(std::move(reload_event));
+                }
             }
 
             shutdown_complete = shutdown_scheduled && all_processes_stopped &&
                                 !control_server.persistence_busy();
         }
         if (shutdown_complete) break;
-        const auto wait_plan = plan_process_lifecycle(
-            processes, pm_tiny::win::monotonic_millis(), control_server.persistence_busy());
-        control_server.run_for(static_cast<unsigned long>(wait_plan.next_wait_ms));
+        const auto now_ms = pm_tiny::win::monotonic_millis();
+        const auto wait_plan = plan_process_lifecycle(processes, now_ms, control_server.persistence_busy());
+        auto delay_ms = static_cast<unsigned long>(wait_plan.next_wait_ms);
+        if (next_log_drain_due_ms) {
+            const auto remaining = next_log_drain_due_ms > now_ms ? next_log_drain_due_ms - now_ms : 0;
+            delay_ms = std::min(delay_ms, static_cast<unsigned long>(remaining));
+        }
+        control_server.run_for(delay_ms);
     }
 
     control_server.stop();

@@ -47,6 +47,15 @@ CLI > 环境变量 > pm_tiny.yaml > 内置默认值
 | `PM_TINY_LOG_MAX_SIZE_KB` | daemon 日志轮转大小 | `4096` |
 | `PM_TINY_LOG_ARCHIVE_COUNT` | daemon 历史日志数量 | `3` |
 
+每个程序可配置 `memory_limit_kb`（硬限额，0 关闭）、`memory_threshold_kb`（根进程 RSS 软阈值，0 关闭）、
+`memory_threshold_samples`（连续超阈值采样次数，默认 3）和 `memory_check_interval_s`（采样周期，默认 10 秒）。
+软阈值达到连续次数后复用既有 `failure_action` 和重启限流路径。daemon 同时在 `<home>/events.jsonl` 写入有界生命周期事件流，
+单文件 1 MiB、保留 2 个轮转文件。
+若事件文件初次打开、追加或 flush 失败，daemon 保留内存事件环并将持久化标记为 degraded，记录最近一次错误；写入恢复后自动清除 degraded 状态，
+不会因事件日志介质故障停止受管进程。
+`pm info --json`（Android 使用 `pm2`）中的 `events_persistence` 提供 `degraded`、`last_error`
+和累计 `failure_count`，文本输出也提供对应字段。首次打开失败后需修复路径并重启 daemon 才会重新打开事件文件。
+
 Linux/Android 平台变量为 `PM_TINY_SOCK_FILE`、`PM_TINY_UDS_ABSTRACT_NAMESPACE`、
 `PM_TINY_PROCESS_TREE_MODE` 和 `PM_TINY_CGROUP_ROOT`。Windows 平台变量为
 `PM_TINY_PIPE_NAME` 与 `PM_TINY_PIPE_SDDL`。

@@ -2,6 +2,7 @@
 // Created by luo on 2021/10/6.
 //
 #include "cli_command.h"
+#include "cli_response.h"
 #include "posix_privilege_wrapper.h"
 #include "connection_error.h"
 #include "pm_funcs.h"
@@ -10,6 +11,8 @@
 #include "session.h"
 
 #include <cerrno>
+#include <algorithm>
+#include <thread>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -86,7 +89,7 @@ std::string resolve_start_executable(const std::string &input, const std::string
     throw std::runtime_error("resolve executable not found: " + input);
 }
 
-std::unique_ptr<pm_tiny::session_t> connect_to_daemon() {
+std::unique_ptr<pm_tiny::session_t> connect_to_daemon(pm_tiny::cli::wait_deadline deadline) {
     const pm_tiny::daemon_cli_options options;
     const auto resolved = pm_tiny::resolve_daemon_config(options, pm_tiny::daemon_platform::posix);
     if (!resolved.success) {
@@ -94,7 +97,8 @@ std::unique_ptr<pm_tiny::session_t> connect_to_daemon() {
         return nullptr;
     }
     const auto &socket_path = resolved.config.socket_file;
-    const int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    const bool timed = deadline != pm_tiny::cli::wait_deadline::max();
+    const int fd = socket(AF_UNIX, SOCK_STREAM | (timed ? SOCK_NONBLOCK : 0), 0);
     if (fd < 0) {
         perror("client socket error");
         return nullptr;
@@ -121,7 +125,21 @@ std::unique_ptr<pm_tiny::session_t> connect_to_daemon() {
         std::memcpy(endpoint.sun_path, socket_path.c_str(), socket_path.size() + 1);
         length = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + socket_path.size());
     }
-    if (connect(fd, reinterpret_cast<sockaddr *>(&endpoint), length) < 0) {
+    int result;
+    for (;;) {
+        if (timed && (pm_is_stop || std::chrono::steady_clock::now() >= deadline)) {
+            close(fd);
+            return nullptr;
+        }
+        result = connect(fd, reinterpret_cast<sockaddr *>(&endpoint), length);
+        // A full Unix socket backlog reports EAGAIN without starting a connection.
+        if (result == 0 || !timed || (errno != EAGAIN && errno != EINTR)) break;
+        const auto retry = std::min(deadline - std::chrono::steady_clock::now(),
+            std::chrono::steady_clock::duration(std::chrono::milliseconds(5)));
+        if (retry > std::chrono::steady_clock::duration::zero())
+            std::this_thread::sleep_for(retry);
+    }
+    if (result < 0) {
         const int connect_errno = errno;
         close(fd);
         pm_tiny::cli::connection_error_info error_info;
@@ -188,7 +206,11 @@ int main(int argc, char *argv[]) {
     }
 
     configure_signals();
-    auto session = connect_to_daemon();
+    if (command.kind == pm_tiny::cli::command_kind::wait) {
+        const bool reached = pm_funcs::wait_for_state(command, connect_to_daemon);
+        return pm_is_stop ? 130 : (reached ? EXIT_SUCCESS : EXIT_FAILURE);
+    }
+    auto session = connect_to_daemon(pm_tiny::cli::wait_deadline::max());
     if (!session) return EXIT_FAILURE;
 
     using namespace pm_funcs;
@@ -278,6 +300,14 @@ int main(int argc, char *argv[]) {
             success = show_prog_log(*session, command.name, command.log_history);
             break;
         case pm_tiny::cli::command_kind::inspect: success = inspect_proc(*session, command.name); break;
+        case pm_tiny::cli::command_kind::events:
+            success = pm_funcs::show_events(*session, command);
+            break;
+        case pm_tiny::cli::command_kind::capabilities:
+            success = pm_funcs::display_capabilities(*session);
+            break;
+        case pm_tiny::cli::command_kind::wait:
+            break;
         case pm_tiny::cli::command_kind::reload: success = pm_tiny_reload(*session, 1, command.no_list); break;
         case pm_tiny::cli::command_kind::quit: success = pm_tiny_quit(*session); break;
         case pm_tiny::cli::command_kind::version: success = show_version(*session); break;

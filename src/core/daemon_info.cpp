@@ -103,6 +103,8 @@ void append_daemon_info(frame_t &f, const daemon_info_snapshot &s) {
     fappend_value<std::uint8_t>(f, static_cast<std::uint8_t>(s.state));
     append_bool(f, s.single_threaded_control_loop); append_bool(f, s.persistence_active);
     fappend_value(f, s.file_config_count); fappend_value(f, s.runtime_definition_count);
+    append_bool(f, s.events_persistence_degraded); fappend_value(f, s.events_persistence_error);
+    fappend_value(f, s.events_persistence_failure_count);
     fappend_value(f, s.config_file); append_bool(f, s.config_loaded); fappend_value(f, s.home_dir);
     fappend_value(f, s.pid_file); fappend_value(f, s.program_config_file);
     fappend_value(f, s.app_environ_dir); fappend_value(f, s.app_log_dir); fappend_value(f, s.daemon_log_file);
@@ -125,13 +127,16 @@ void append_daemon_info(frame_t &f, const daemon_info_snapshot &s) {
         fappend_value(f, entry.first);
         fappend_value<std::uint8_t>(f, static_cast<std::uint8_t>(entry.second));
     }
+    append_bool(f, s.event_cursor);
 }
 
 daemon_info_snapshot read_daemon_info(iframe_stream &stream) {
     std::int32_t schema = 0;
     stream >> schema;
-    if (schema != daemon_info_schema_version) throw protocol_error("unsupported daemon-info schema");
+    if (schema != 2 && schema != daemon_info_schema_version)
+        throw protocol_error("unsupported daemon-info schema");
     daemon_info_snapshot s;
+    s.schema_version = schema;
     stream >> s.version >> s.protocol_version;
     s.platform = read_enum<daemon_info_platform>(stream, 2, "invalid daemon-info platform");
     stream >> s.pid >> s.uptime_ms;
@@ -139,6 +144,8 @@ daemon_info_snapshot read_daemon_info(iframe_stream &stream) {
     s.state = read_enum<daemon_runtime_state>(stream, 2, "invalid daemon-info runtime state");
     s.single_threaded_control_loop = read_bool(stream); s.persistence_active = read_bool(stream);
     stream >> s.file_config_count >> s.runtime_definition_count;
+    s.events_persistence_degraded = read_bool(stream); stream >> s.events_persistence_error;
+    stream >> s.events_persistence_failure_count;
     stream >> s.config_file; s.config_loaded = read_bool(stream); stream >> s.home_dir >> s.pid_file;
     stream >> s.program_config_file >> s.app_environ_dir >> s.app_log_dir >> s.daemon_log_file;
     stream >> s.uds_address; s.uds_abstract_namespace = read_bool(stream);
@@ -163,6 +170,7 @@ daemon_info_snapshot read_daemon_info(iframe_stream &stream) {
         if (s.sources.count(key) != 0) throw protocol_error("duplicate daemon-info source key");
         s.sources[key] = read_enum<daemon_config_source>(stream, 4, "invalid daemon-info config source");
     }
+    if (schema >= 3) s.event_cursor = read_bool(stream);
     if (stream.remaining_size() != 0) throw protocol_error("trailing daemon-info payload");
     return s;
 }

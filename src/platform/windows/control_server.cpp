@@ -13,6 +13,7 @@
 #include "process_list.h"
 #include "pm_tiny.h"
 #include "windows_program_persistence.h"
+#include "events_query.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -101,6 +102,18 @@ void apply_manual_stop(ProcessHandle &process, RuntimeControlState &runtime_stat
     runtime_state.dependencies.mark_idle(process.config.name);
 }
 
+void record_control_event(RuntimeControlState &runtime_state,
+                          lifecycle_event_kind kind,
+                          const std::string &name,
+                          unsigned long long generation) {
+    lifecycle_event event;
+    event.kind = kind;
+    event.name = name;
+    event.generation = generation;
+    event.time_unix_ms = current_unix_time_millis();
+    runtime_state.events.record(std::move(event));
+}
+
 runtime_snapshot snapshot_runtime(const ProcessHandle &process,
                                   const RuntimeControlState &runtime_state,
                                   unsigned long long now_ms) {
@@ -127,6 +140,10 @@ runtime_snapshot snapshot_runtime(const ProcessHandle &process,
             snapshot.rss_kib = static_cast<std::int64_t>(counters.WorkingSetSize / 1024ULL);
         }
     }
+    snapshot.has_peak_rss = process.memory_state.peak_rss_kib >= 0;
+    if (snapshot.has_peak_rss) snapshot.peak_rss_kib = process.memory_state.peak_rss_kib;
+    snapshot.memory_breach_count = process.memory_state.breach_count;
+    snapshot.memory_limit_enforced = process.config.memory_limit_kb > 0;
     if (process.termination.phase() != termination_phase::none || (process.has_process && !active))
         snapshot.state = PM_TINY_PROG_STATE_REQUEST_STOP;
     else if (active) snapshot.state = snapshot.ready ? PM_TINY_PROG_STATE_RUNING : PM_TINY_PROG_STATE_STARTING;
@@ -152,11 +169,11 @@ runtime_snapshot snapshot_runtime(const ProcessHandle &process,
     }
     snapshot.process_tree_backend = "job_object";
     snapshot.config_source = process.config_source;
-    snapshot.log_degraded = process.log_health.degraded;
-    snapshot.log_dropped_bytes = process.log_health.dropped_bytes;
-    snapshot.log_last_error = process.log_health.last_error;
-    snapshot.log_retry_remaining_ms = process.log_health.degraded && process.log_health.retry_due_ms >
-        static_cast<std::int64_t>(now_ms) ? process.log_health.retry_due_ms - static_cast<std::int64_t>(now_ms) : 0;
+    const auto log = process.log_writer ? process.log_writer->status() : file_log_status{};
+    snapshot.log_degraded = log.health.degraded;
+    snapshot.log_dropped_bytes = log.health.dropped_bytes;
+    snapshot.log_last_error = log.health.last_error;
+    snapshot.log_retry_remaining_ms = log.retry_remaining_ms;
     snapshot.log_paths = process.log_paths;
     return snapshot;
 }
@@ -238,6 +255,10 @@ void ControlServer::run_for(unsigned long milliseconds) {
 
 bool ControlServer::persistence_busy() const {
     return persistence_.busy();
+}
+
+void ControlServer::close_process_logs(const std::string &name, unsigned long long generation) {
+    if (server_) server_->close_process_logs(name, generation);
 }
 
 void ControlServer::refresh_process_exit_watches() {
@@ -365,12 +386,21 @@ void ControlServer::handle_async_request(const std::shared_ptr<AsyncNamedPipeSes
         for (const auto &entry : config_map_) {
             configs.push_back(entry.second);
         }
+        std::string validation_error;
+        if (!validate_program_working_directories(configs, validation_error)) {
+            session->send(make_control_response(request, -1, "ERR " + validation_error + "\n"));
+            session->finish();
+            return;
+        }
         const std::string config_path = program_config_path_;
         const std::string environ_path = app_environ_dir_;
         if (!persistence_.submit([configs, config_path, environ_path]() {
+            pm_tiny::persistence_result result;
             std::string error;
-            const int result = save_program_configs(configs, config_path, environ_path, error);
-            if (result != 0 && !error.empty()) daemon_log_message(daemon_log_level_t::error, error);
+            result.code = save_program_configs(configs, config_path, environ_path, error);
+            result.message = std::move(error);
+            if (result.code != 0 && !result.message.empty())
+                daemon_log_message(daemon_log_level_t::error, result.message);
             return result;
         })) {
             session->send(make_control_response(request, -1, "ERR persistence operation busy\n"));
@@ -439,8 +469,12 @@ void ControlServer::handle_async_request(const std::shared_ptr<AsyncNamedPipeSes
     }
     if (!process->has_process) {
         if (decoded.command == control_command::stop) {
+            record_control_event(runtime_state_, lifecycle_event_kind::stop,
+                                 decoded.name, process->generation);
             session->send(make_control_response(request, 0, "OK already stopped\n"));
         } else if (decoded.command == control_command::remove) {
+            record_control_event(runtime_state_, lifecycle_event_kind::delete_prog,
+                                 decoded.name, process->generation);
             processes_.erase(process);
             session->send(make_control_response(request, 0, "OK deleted\n"));
         } else {
@@ -468,7 +502,7 @@ void ControlServer::handle_async_request(const std::shared_ptr<AsyncNamedPipeSes
 }
 
 void ControlServer::poll_pending_responses() {
-    int save_result = -1;
+    pm_tiny::persistence_result save_result;
     const bool save_completed = persistence_.poll(save_result);
     for (auto it = pending_responses_.begin(); it != pending_responses_.end();) {
         auto session = it->session.lock();
@@ -507,10 +541,11 @@ void ControlServer::poll_pending_responses() {
             ++it;
             continue;
         }
-        const int response_code = it->command == control_command::save && save_result != 0 ? -1 : 0;
+        const int response_code = it->command == control_command::save && save_result.code != 0 ? -1 : 0;
         auto response = make_control_response(it->request, response_code,
             it->command == control_command::save ?
-                (save_result == 0 ? "OK saved\n" : "ERR save failed\n") :
+                (save_result.code == 0 ? "OK saved\n" :
+                 ("ERR " + (save_result.message.empty() ? std::string("save failed") : save_result.message) + "\n")) :
             it->command == control_command::reload ? "OK reloaded\n" :
             it->command == control_command::restart ? "OK restarted\n" :
             it->command == control_command::remove ? "OK deleted\n" : "OK stopped\n");
@@ -521,6 +556,10 @@ void ControlServer::poll_pending_responses() {
             metadata.last_pid = process->last_pid;
             append_program_log_response(response.payload, metadata);
         }
+        if (it->command == control_command::stop || it->command == control_command::remove)
+            record_control_event(runtime_state_, it->command == control_command::remove
+                ? lifecycle_event_kind::delete_prog : lifecycle_event_kind::stop,
+                it->name, it->generation);
         session->send(std::move(response));
         if (it->command == control_command::restart && it->show_log) {
             begin_log_stream(session, it->request, it->name, false, log_request_mode::live);
@@ -624,7 +663,21 @@ void ControlServer::poll_log_streams() {
         const bool generation_exists = process != processes_.end() && process->generation == it->generation;
         const bool generation_active = generation_exists && process->has_process;
         const auto tail_begin = generation_exists ? process->log_tail.begin_offset() : 0;
-        if (generation_exists && it->offset < tail_begin) it->offset = tail_begin;
+        // A stopped generation has at most one bounded tail left to send, plus its final frame.
+        if (generation_active && session->queued_bytes() >= live_log_queue_high_water) {
+            ++it;
+            continue;
+        }
+        if (generation_exists && it->offset < tail_begin) {
+            protocol_message notice;
+            notice.type = it->request.type;
+            notice.request_id = it->request.request_id;
+            notice.flags = protocol_flag_response | protocol_flag_stream | protocol_flag_more;
+            fappend_value<std::int32_t>(notice.payload, 1);
+            fappend_value(notice.payload, std::string(live_log_skipped_notice));
+            session->send(std::move(notice));
+            it->offset = tail_begin;
+        }
         if (generation_exists && it->offset < process->log_tail.total_bytes()) {
             const auto content = process->log_tail.read(it->offset, 16 * 1024);
             const auto count = content.size();
@@ -666,6 +719,8 @@ pm_tiny::protocol_message ControlServer::handle_message(const pm_tiny::protocol_
     if (!decoded.success) return make_control_response(request, -1, "ERR " + decoded.error + "\n");
     if (decoded.command == control_command::list) return handle_list(request);
     if (decoded.command == control_command::info) return handle_info(request);
+    if (decoded.command == control_command::events) return handle_events(request);
+    if (decoded.command == control_command::events_query) return handle_events_query(request);
     const auto &args = decoded.name;
     std::string result;
     switch (decoded.command) {
@@ -706,10 +761,53 @@ pm_tiny::protocol_message ControlServer::handle_message(const pm_tiny::protocol_
             return response;
         }
         case control_command::list: break;
-        case control_command::info: break;
+        case control_command::info:
+        case control_command::events:
+        case control_command::events_query: break;
     }
     const bool error = result.rfind("ERR", 0) == 0;
     return make_control_response(request, error ? -1 : 0, result);
+}
+
+pm_tiny::protocol_message ControlServer::handle_events_query(const pm_tiny::protocol_message &request) {
+    iframe_stream stream(request.payload);
+    auto payload = make_events_query_response(runtime_state_.events, stream);
+    iframe_stream status_stream(*payload);
+    std::int32_t status = 0;
+    status_stream >> status;
+    protocol_message response;
+    response.type = request.type;
+    response.request_id = request.request_id;
+    response.flags = protocol_flag_response;
+    if (status != 0) response.flags |= protocol_flag_error;
+    response.payload = std::move(*payload);
+    return response;
+}
+
+pm_tiny::protocol_message ControlServer::handle_events(const pm_tiny::protocol_message &request) {
+    iframe_stream stream(request.payload);
+    std::string name;
+    std::int32_t limit = 100;
+    try {
+        stream >> name;
+        stream >> limit;
+    } catch (const std::exception &) {
+        name.clear();
+        limit = 100;
+    }
+    if (limit < 0) limit = 0;
+    if (limit > 100000) limit = 100000;
+    const auto events = runtime_state_.events.query(name, static_cast<std::size_t>(limit));
+    protocol_message response;
+    response.type = request.type;
+    response.request_id = request.request_id;
+    response.flags = protocol_flag_response;
+    fappend_value<std::int32_t>(response.payload, 0);
+    fappend_value(response.payload, std::string("success"));
+    fappend_value<std::uint64_t>(response.payload, runtime_state_.events.dropped_count());
+    fappend_value<std::int32_t>(response.payload, static_cast<std::int32_t>(events.size()));
+    for (const auto &event : events) append_lifecycle_event(response.payload, event);
+    return response;
 }
 
 pm_tiny::protocol_message ControlServer::handle_info(const pm_tiny::protocol_message &request) {
@@ -722,6 +820,12 @@ pm_tiny::protocol_message ControlServer::handle_info(const pm_tiny::protocol_mes
                      runtime_state_.reload_pending ? daemon_runtime_state::reloading :
                      daemon_runtime_state::running;
     snapshot.persistence_active = persistence_.busy();
+    if (runtime_state_.events_writer) {
+        const auto events = runtime_state_.events_writer->status();
+        snapshot.events_persistence_degraded = events.health.degraded;
+        if (events.health.degraded) snapshot.events_persistence_error = events.health.last_error;
+        snapshot.events_persistence_failure_count = events.failures;
+    }
     for (const auto &process : processes_) {
         if (process.config_source == "runtime") ++snapshot.runtime_definition_count;
         else ++snapshot.file_config_count;
@@ -741,6 +845,7 @@ pm_tiny::protocol_message ControlServer::handle_info(const pm_tiny::protocol_mes
     snapshot.log_degraded = log.degraded; snapshot.log_last_error = log.last_error;
     snapshot.dynamic_create = true; snapshot.pty = false; snapshot.switch_user = false;
     snapshot.oom_adjust = false; snapshot.failure_action = true; snapshot.service_mode = true;
+    snapshot.event_cursor = true;
     snapshot.process_tree_backends = {"job_object"};
     auto response = make_control_response(request, 0, "success");
     append_daemon_info(response.payload, snapshot);
@@ -950,6 +1055,7 @@ pm_tiny::protocol_message ControlServer::handle_inspect(const pm_tiny::protocol_
     snapshot.config = static_cast<const prog_cfg_t &>(cfg);
     if (process != processes_.end()) {
         snapshot.runtime = snapshot_runtime(*process, runtime_state_, now_ms);
+        snapshot.recent_exits.assign(process->crash_history.begin(), process->crash_history.end());
     } else {
         snapshot.runtime.pty = pty_mode_t::unsupported;
         snapshot.runtime.process_tree_backend = "job_object";

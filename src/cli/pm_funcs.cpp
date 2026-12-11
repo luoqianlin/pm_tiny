@@ -27,13 +27,16 @@
 #include "dependency_graph_renderer.h"
 #include "cli_command.h"
 #include "cli_response.h"
+#include "lifecycle_event.h"
+#include "events_query.h"
 
 extern volatile sig_atomic_t pm_is_stop;
 namespace pm_funcs {
     namespace {
+        using pm_tiny::cli::wait_deadline;
         enum class wait_result_t { ready, interrupted, error };
 
-        wait_result_t wait_socket(int fd, bool write_ready) {
+        wait_result_t wait_socket(int fd, bool write_ready, wait_deadline deadline = wait_deadline::max()) {
             if (fd < 0 || fd >= FD_SETSIZE) {
                 errno = EBADF;
                 perror("pselect");
@@ -49,13 +52,23 @@ namespace pm_funcs {
             }
             wait_result_t result = wait_result_t::error;
             while (!pm_is_stop) {
+                timespec timeout{};
+                const bool timed = deadline != wait_deadline::max();
+                if (timed) {
+                    const auto remaining = deadline - std::chrono::steady_clock::now();
+                    if (remaining <= decltype(remaining)::zero()) break;
+                    const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(remaining);
+                    timeout.tv_sec = static_cast<time_t>(seconds.count());
+                    timeout.tv_nsec = static_cast<long>(std::chrono::duration_cast<std::chrono::nanoseconds>(remaining - seconds).count());
+                }
                 fd_set fds;
                 FD_ZERO(&fds);
                 FD_SET(fd, &fds);
                 int rc = ::pselect(fd + 1,
                                    write_ready ? nullptr : &fds,
                                    write_ready ? &fds : nullptr,
-                                   nullptr, nullptr, &previous_signals);
+                                   nullptr, timed ? &timeout : nullptr, &previous_signals);
+                if (rc == 0) break;
                 if (rc > 0 && FD_ISSET(fd, &fds)) {
                     result = wait_result_t::ready;
                     break;
@@ -74,29 +87,31 @@ namespace pm_funcs {
         }
 
         bool write_command(pm_tiny::session_t &session,
-                           const pm_tiny::frame_ptr_t &frame) {
+                           const pm_tiny::frame_ptr_t &frame,
+                           wait_deadline deadline = wait_deadline::max()) {
             if (pm_is_stop || session.write_command_frame(frame, 0) < 0) return false;
             while (!session.sbuf_empty() && !session.is_close()) {
-                if (wait_socket(session.get_fd(), true) != wait_result_t::ready) return false;
+                if (wait_socket(session.get_fd(), true, deadline) != wait_result_t::ready) return false;
                 session.write();
             }
             return !pm_is_stop && !session.is_close();
         }
 
-        pm_tiny::frame_ptr_t read_response(pm_tiny::session_t &session) {
+        pm_tiny::frame_ptr_t read_response(pm_tiny::session_t &session, wait_deadline deadline) {
             while (!pm_is_stop && !session.is_close()) {
                 auto frame = session.read_frame(0);
                 if (frame) return frame;
-                if (wait_socket(session.get_fd(), false) != wait_result_t::ready) break;
+                if (wait_socket(session.get_fd(), false, deadline) != wait_result_t::ready) break;
                 session.read();
             }
             return nullptr;
         }
 
         pm_tiny::frame_ptr_t request(pm_tiny::session_t &session,
-                                     const pm_tiny::frame_ptr_t &frame) {
-            if (!write_command(session, frame)) return nullptr;
-            return read_response(session);
+                                     const pm_tiny::frame_ptr_t &frame,
+                                     wait_deadline deadline = wait_deadline::max()) {
+            if (!write_command(session, frame, deadline)) return nullptr;
+            return read_response(session, deadline);
         }
 
         bool handle_response(const pm_tiny::cli::parsed_command &command,
@@ -282,6 +297,83 @@ namespace pm_funcs {
         return handle_response(named_command(pm_tiny::cli::command_kind::version), *rf, result);
     }
 
+    bool show_events(pm_tiny::session_t &session, const pm_tiny::cli::parsed_command &command) {
+        pm_tiny::frame_ptr_t f = std::make_unique<pm_tiny::frame_t>();
+        f->push_back(static_cast<std::uint8_t>(
+                pm_tiny::cli::command_protocol_type(pm_tiny::cli::command_kind::events)));
+        pm_tiny::append_events_query_request(*f, command.events_name, command.events_limit,
+                                             command.events_after_set, command.events_after);
+        auto rf = request(session, f);
+        if (!rf) return false;
+        pm_tiny::cli::cli_response_result result;
+        return handle_response(command, *rf, result);
+    }
+
+    bool display_capabilities(pm_tiny::session_t &session) {
+        auto f = std::make_unique<pm_tiny::frame_t>();
+        f->push_back(static_cast<std::uint8_t>(
+            pm_tiny::cli::command_protocol_type(pm_tiny::cli::command_kind::capabilities)));
+        auto response = request(session, f);
+        if (!response) return false;
+        pm_tiny::cli::parsed_command command;
+        command.kind = pm_tiny::cli::command_kind::capabilities;
+        command.info_json = true;
+        pm_tiny::cli::cli_response_result result;
+        return handle_response(command, *response, result);
+    }
+
+    bool wait_for_state(const pm_tiny::cli::parsed_command &command,
+                        const std::function<std::unique_ptr<pm_tiny::session_t>(wait_deadline)> &connect) {
+        std::unique_ptr<pm_tiny::session_t> session;
+        const auto result = pm_tiny::cli::execute_wait(
+            command,
+            [&](wait_deadline deadline, std::vector<pm_tiny::process_list_entry> &entries, std::string &error_text) {
+                if (!session) session = connect(deadline);
+                if (!session) return false;
+                pm_tiny::frame_ptr_t frame = std::make_unique<pm_tiny::frame_t>();
+                frame->push_back(static_cast<std::uint8_t>(
+                    pm_tiny::cli::command_protocol_type(pm_tiny::cli::command_kind::list)));
+                auto response = request(*session, frame, deadline);
+                if (!response) return false;
+                pm_tiny::cli::cli_response_result snapshot;
+                try {
+                    snapshot = pm_tiny::cli::interpret_control_response(
+                        command, *response, PM_TINY_VERSION);
+                } catch (const std::exception &exception) {
+                    error_text = std::string("pm: invalid response from pm_tiny: ") +
+                                 exception.what() + "\n";
+                    return false;
+                }
+                if (!snapshot.success) {
+                    error_text = snapshot.stderr_text;
+                    return false;
+                }
+                entries = std::move(snapshot.process_entries);
+                return true;
+            },
+            [](std::int32_t delay_ms) {
+                timespec timeout{static_cast<time_t>(delay_ms / 1000),
+                                 static_cast<long>(delay_ms % 1000) * 1000000L};
+                pselect(0, nullptr, nullptr, nullptr, &timeout, nullptr);
+            },
+            []() { return pm_is_stop != 0; });
+
+        if (result.state == pm_tiny::cli::wait_execution_state::reached) {
+            std::fputs(pm_tiny::cli::render_wait_result(
+                command, result.progress, result.elapsed_ms, true).c_str(), stdout);
+            return true;
+        }
+        if (result.state == pm_tiny::cli::wait_execution_state::timed_out) {
+            std::fputs(pm_tiny::cli::render_wait_result(
+                command, result.progress, result.elapsed_ms, false).c_str(),
+                command.wait_json ? stdout : stderr);
+        } else if (result.state == pm_tiny::cli::wait_execution_state::request_failed &&
+                   !result.error.empty()) {
+            std::fputs(result.error.c_str(), stderr);
+        }
+        return false;
+    }
+
     bool loop_read_show_process_log(pm_tiny::session_t &session) {
         int msg_type = 1;
         std::string msg_content;
@@ -290,7 +382,7 @@ namespace pm_funcs {
                 break;
             }
             bool consumed_frame = false;
-            while (true) {
+            while (!pm_is_stop) {
                 auto rf = session.get_frame_from_buf();
                 if (!rf)break;
                 consumed_frame = true;
@@ -302,20 +394,25 @@ namespace pm_funcs {
                 if (msg_type == 2) {
                     continue;
                 }
-                printf("%s", msg_content.c_str());
-                fflush(stdout);
+                if (std::fwrite(msg_content.data(), 1, msg_content.size(), stdout) != msg_content.size() ||
+                    std::fflush(stdout) != 0) {
+                    if (!pm_is_stop) std::perror("pm: write log output");
+                    return false;
+                }
                 msg_content = "";
                 if (msg_type == 0) {
                     break;
                 }
             }
-            if (msg_type == 0) {
+            if (pm_is_stop || msg_type == 0) {
                 break;
             }
             if (consumed_frame) continue;
             if (wait_socket(session.get_fd(), false) != wait_result_t::ready) break;
-            session.read();
+            if (session.read() < 0) break;
         }
+        if (!pm_is_stop && msg_type != 0)
+            std::fputs("pm: log stream disconnected before the process exit message\n", stderr);
         return !pm_is_stop && msg_type == 0;
     }
 

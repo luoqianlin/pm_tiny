@@ -259,10 +259,34 @@ bool recover_program_config_save(const std::string &program_config_path,
     return flush_directory(parent_directory(journal));
 }
 
+bool validate_program_working_directories(const std::vector<ProgramConfig> &configs,
+                                          std::string &error) {
+    for (const auto &config : configs) {
+        const auto path = utf8_to_wide(config.cwd);
+        const DWORD attributes = GetFileAttributesW(path.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES) {
+            const DWORD last_error = GetLastError();
+            error = "Program `" + config.name + "` working directory " +
+                    (last_error == ERROR_FILE_NOT_FOUND || last_error == ERROR_PATH_NOT_FOUND
+                         ? "does not exist: " : "cannot be accessed: ") + config.cwd;
+            if (last_error != ERROR_FILE_NOT_FOUND && last_error != ERROR_PATH_NOT_FOUND)
+                error += " (error " + std::to_string(last_error) + ")";
+            return false;
+        }
+        if ((attributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+            error = "Program `" + config.name + "` working directory is not a directory: " + config.cwd;
+            return false;
+        }
+    }
+    error.clear();
+    return true;
+}
+
 int save_program_configs(const std::vector<ProgramConfig> &configs,
                          const std::string &program_config_path,
                          const std::string &app_environ_dir,
                          std::string &error) {
+    if (!validate_program_working_directories(configs, error)) return -1;
     if (!recover_program_config_save(program_config_path, app_environ_dir, error)) return -1;
     const std::string suffix = ".txn." + std::to_string(GetCurrentProcessId()) + "." +
                                std::to_string(static_cast<long long>(std::time(nullptr)));

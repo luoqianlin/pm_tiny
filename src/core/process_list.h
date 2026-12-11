@@ -9,7 +9,7 @@
 
 namespace pm_tiny {
 
-constexpr std::int32_t process_list_schema_version = 5;
+constexpr std::int32_t process_list_schema_version = 6;
 
 enum class pty_mode_t : std::int32_t {
     unsupported = -1,
@@ -29,6 +29,9 @@ struct process_list_entry {
     std::int64_t uptime_ms = 0;
     bool has_rss = false;
     std::int64_t rss_kib = 0;
+    bool has_peak_rss = false;
+    std::int64_t peak_rss_kib = 0;
+    std::int32_t memory_breach_count = 0;
     bool daemon = false;
     pty_mode_t pty = pty_mode_t::unsupported;
     std::vector<std::string> depends_on;

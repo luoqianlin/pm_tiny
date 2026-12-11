@@ -10,6 +10,9 @@
   log_mode: split
   log_max_size_kb: 4096
   log_archive_count: 3
+  memory_threshold_kb: 262144
+  memory_threshold_samples: 3
+  memory_check_interval_s: 10
 
 - name: demo_ping
   executable: cmd.exe

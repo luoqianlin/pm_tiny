@@ -2,6 +2,19 @@
 
 All notable changes to PM_Tiny are documented in this file.
 
+## [4.2.0]
+
+### Added
+
+- Lifecycle and crash history, with cursor-based queries through `pm events --after`.
+- `pm wait` for a process state or generation and `pm capabilities --json` for feature discovery.
+- Per-program memory thresholds and memory limit diagnostics on Linux, Android, and Windows.
+
+### Fixed
+
+- Keep supervision responsive under heavy logging and local IPC traffic, and keep slow live log subscribers connected.
+- Save absolute working directories for dynamically defined programs and report missing directories on later starts or saves.
+
 ## [4.1.1] - 2026-08-18
 
 ### Added

@@ -33,5 +33,12 @@ namespace pm_tiny {
 
     int save_prog_cfg(const std::vector<prog_cfg_t> &cfgs,
                       const std::string &cfg_path, const std::string &app_environ_dir);
+
+    int save_prog_cfg(const std::vector<prog_cfg_t> &cfgs,
+                      const std::string &cfg_path, const std::string &app_environ_dir,
+                      std::string &error);
+
+    bool validate_prog_cfg_working_directories(const std::vector<prog_cfg_t> &cfgs,
+                                               std::string &error);
 }
 #endif //PM_TINY_PROG_CFG_H

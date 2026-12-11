@@ -82,6 +82,29 @@ void test_peer_shutdown_marks_session_closed() {
     expect(session.is_close(), "session should close when peer disconnects");
 }
 
+void test_large_control_response_with_partial_writes() {
+    auto sv = make_socket_pair();
+    expect(pm_tiny::set_nonblock(sv[0]) == 0, "set_nonblock failed");
+    pm_tiny::session_t session(sv[0], 0);
+    auto frame = std::make_unique<pm_tiny::frame_t>(2 * 1024 * 1024, 'a');
+    frame->front() = 0;
+    frame->back() = 'z';
+    expect(session.write_frame(frame, 0) > 0 && !session.sbuf_empty(),
+           "a legal response larger than 1 MiB should queue");
+
+    pm_tiny::protocol_decoder decoder;
+    std::array<std::uint8_t, 64 * 1024> chunk{};
+    while (decoder.empty()) {
+        const auto count = recv(sv[1], chunk.data(), chunk.size(), MSG_DONTWAIT);
+        expect(count > 0, "partial frame should make progress");
+        decoder.feed(chunk.data(), static_cast<std::size_t>(count));
+        session.write();
+    }
+    expect(session.sbuf_empty() && decoder.pop().payload == *frame,
+           "partial writes should preserve the entire response");
+    ::close(sv[1]);
+}
+
 void test_nonblocking_empty_read_keeps_session_open() {
     auto sv = make_socket_pair();
     expect(pm_tiny::set_nonblock(sv[0]) == 0, "set_nonblock failed");
@@ -111,6 +134,7 @@ int main() {
     test_write_frame_encodes_v2();
     test_read_frame_unescapes_payload();
     test_peer_shutdown_marks_session_closed();
+    test_large_control_response_with_partial_writes();
     test_nonblocking_empty_read_keeps_session_open();
     test_destructor_closes_owned_fd();
     return 0;

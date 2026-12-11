@@ -37,7 +37,17 @@ cleanup() {
 }
 trap cleanup EXIT
 
-[[ -x "$BIN_DIR/pm_tiny" && -x "$BIN_DIR/pm2" && -x "$PROBE_BIN" ]]
+[[ -x "$BIN_DIR/pm_tiny" && -x "$BIN_DIR/pm2" ]] || {
+    echo "missing Android install binaries under $BIN_DIR (expected pm_tiny and pm2)" >&2
+    exit 1
+}
+[[ -x "$PROBE_BIN" ]] || {
+    echo "sdk probe is not executable: $PROBE_BIN" >&2
+    echo "available probe candidates:" >&2
+    find "$ROOT" -type f -name pm_sdk_ready_tick_probe -print 2>/dev/null | sed 's/^/  /' >&2 || true
+    echo "pass the exact probe path as argument 3" >&2
+    exit 1
+}
 adb -s "$SERIAL" shell "mkdir -p '$REMOTE/home/logs' '$REMOTE/home/environ'"
 adb -s "$SERIAL" push "$BIN_DIR/pm_tiny" "$REMOTE/pm_tiny" >/dev/null
 adb -s "$SERIAL" push "$BIN_DIR/pm2" "$REMOTE/pm2_test" >/dev/null
@@ -61,7 +71,7 @@ done
 
 info=$(remote_pm info --json)
 printf '%s\n' "$info" > "$ARTIFACT_DIR/info.json"
-python3 -c 'import json,sys; data=json.load(sys.stdin); assert data["schema_version"] == 1; assert data["identity"]["version"] == sys.argv[2]; assert data["identity"]["platform"] == "android"; assert data["identity"]["pid"] > 0; assert data["identity"]["uptime_ms"] >= 0; assert data["runtime"]["mode"] == "foreground"; assert data["runtime"]["state"] == "running"; assert data["config"]["home_dir"]["source"] == "environment"; assert data["ipc"]["uds_address"] == {"value": sys.argv[1], "source": "environment"}; assert data["capabilities"]["pty"] is True' "$SOCKET" "$EXPECTED_VERSION" <<< "$info"
+python3 -c 'import json,sys; data=json.load(sys.stdin); assert data["schema_version"] == 3; assert data["events_persistence"] == {"degraded": False, "last_error": "", "failure_count": 0}; assert data["identity"]["version"] == sys.argv[2]; assert data["identity"]["platform"] == "android"; assert data["identity"]["pid"] > 0; assert data["identity"]["uptime_ms"] >= 0; assert data["runtime"]["mode"] == "foreground"; assert data["runtime"]["state"] == "running"; assert data["config"]["home_dir"]["source"] == "environment"; assert data["ipc"]["uds_address"] == {"value": sys.argv[1], "source": "environment"}; assert data["capabilities"]["pty"] is True; assert data["capabilities"]["event_cursor"] is True' "$SOCKET" "$EXPECTED_VERSION" <<< "$info"
 
 for _ in $(seq 1 100); do
     status=$(remote_pm list --json 2>/dev/null)

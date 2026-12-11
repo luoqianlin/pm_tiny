@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+import json
 import os
 import signal
 import socket
@@ -71,6 +72,18 @@ def main():
     run_case(pm, ["ls"], read_request=True)
     run_case(pm, ["start", "blocked_write", "--", "/usr/bin/sleep", "1"],
              read_request=False, large_environment=True)
+    with tempfile.TemporaryDirectory(prefix="pm_tiny_wait.") as tmp:
+        with socket.socket(socket.AF_UNIX) as listener:
+            socket_path = os.path.join(tmp, "pm.sock")
+            listener.bind(socket_path)
+            listener.listen(1)
+            environment = dict(os.environ, PM_TINY_HOME=tmp, PM_TINY_SOCK_FILE=socket_path,
+                               PM_TINY_UDS_ABSTRACT_NAMESPACE="0")
+            result = subprocess.run([pm, "wait", "absent", "--timeout-ms", "100", "--json"],
+                                    env=environment, capture_output=True, text=True, timeout=2)
+            response = json.loads(result.stdout)
+            assert result.returncode == 1 and response["error"]["code"] == "TIMEOUT", result
+            assert 100 <= response["elapsed_ms"] < 1000, response
     print("cli signal integration: PASS")
 
 

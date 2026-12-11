@@ -10,7 +10,7 @@
 
 namespace pm_tiny {
 
-constexpr std::int32_t daemon_info_schema_version = 1;
+constexpr std::int32_t daemon_info_schema_version = 3;
 constexpr std::uint32_t daemon_info_max_items = 1024;
 constexpr std::uint32_t daemon_info_max_sources = 64;
 
@@ -25,6 +25,7 @@ const char *daemon_runtime_state_name(daemon_runtime_state value);
 const char *daemon_log_sink_name(daemon_log_sink value);
 
 struct daemon_info_snapshot {
+    std::int32_t schema_version = daemon_info_schema_version;
     std::string version;
     std::int32_t protocol_version = 3;
     daemon_info_platform platform = daemon_info_platform::linux_os;
@@ -35,6 +36,9 @@ struct daemon_info_snapshot {
     daemon_runtime_state state = daemon_runtime_state::running;
     bool single_threaded_control_loop = true;
     bool persistence_active = false;
+    bool events_persistence_degraded = false;
+    std::string events_persistence_error;
+    std::uint64_t events_persistence_failure_count = 0;
     std::uint32_t file_config_count = 0;
     std::uint32_t runtime_definition_count = 0;
 
@@ -76,6 +80,7 @@ struct daemon_info_snapshot {
     bool oom_adjust = false;
     bool failure_action = false;
     bool service_mode = false;
+    bool event_cursor = false;
     std::vector<std::string> process_tree_backends;
 
     std::map<std::string, daemon_config_source> sources;

@@ -68,7 +68,7 @@ bool rotating_log_writer::open(std::string &error) {
         return false;
     }
     if (!ensure_parent_directory(path_, error)) return false;
-    const int fd = ::open(path_.c_str(), O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC, 0600);
+    const int fd = ::open(path_.c_str(), O_CREAT | O_WRONLY | O_APPEND | O_CLOEXEC | O_NONBLOCK, 0600);
     if (fd < 0) {
         error = system_error("open " + path_);
         return false;
@@ -88,7 +88,7 @@ bool rotating_log_writer::open(std::string &error) {
 bool rotating_log_writer::rotate(std::string &error) {
     close();
     if (archive_count_ == 0) {
-        const int fd = ::open(path_.c_str(), O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0600);
+        const int fd = ::open(path_.c_str(), O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC | O_NONBLOCK, 0600);
         if (fd < 0) {
             error = system_error("truncate " + path_);
             return false;

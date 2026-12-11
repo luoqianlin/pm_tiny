@@ -47,6 +47,20 @@ int main() {
     input.runtime.log_last_error = "permission denied";
     input.runtime.log_retry_remaining_ms = 1000;
     input.runtime.log_paths = {"logs/api.log"};
+    input.runtime.has_peak_rss = true;
+    input.runtime.peak_rss_kib = 16384;
+    input.runtime.memory_breach_count = 2;
+    input.runtime.memory_limit_enforced = true;
+    pm_tiny::crash_record exit_record;
+    exit_record.time_unix_ms = 1700000000000LL;
+    exit_record.generation = 6;
+    exit_record.reason = pm_tiny::exit_reason_t::signaled;
+    exit_record.code = 11;
+    exit_record.core_dumped = true;
+    exit_record.uptime_ms = 90000;
+    exit_record.restart_count = 3;
+    exit_record.annotation = "oom_kill";
+    input.recent_exits = {exit_record};
 
     pm_tiny::frame_t frame;
     pm_tiny::append_inspect_snapshot(frame, input);
@@ -60,6 +74,14 @@ int main() {
     expect(actual.runtime.log_degraded && actual.runtime.log_dropped_bytes == 55 &&
            actual.runtime.log_paths == input.runtime.log_paths,
            "inspect log health should round-trip");
+    expect(actual.runtime.has_peak_rss && actual.runtime.peak_rss_kib == 16384 &&
+           actual.runtime.memory_breach_count == 2 && actual.runtime.memory_limit_enforced,
+           "inspect memory state should round-trip");
+    expect(actual.recent_exits.size() == 1 && actual.recent_exits.front().code == 11 &&
+           actual.recent_exits.front().core_dumped &&
+           actual.recent_exits.front().annotation == "oom_kill" &&
+           actual.recent_exits.front().uptime_ms == 90000,
+           "inspect crash history should round-trip");
     expect(stream.remaining_size() == 0, "inspect decoder should consume all fields");
 
     const auto rendered = pm_tiny::cli::render_inspect_snapshot(actual);

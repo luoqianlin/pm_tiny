@@ -40,6 +40,7 @@
 #include "pm_tiny_helper.h"
 #include "frame_stream.hpp"
 #include "prog.h"
+#include "lifecycle_event.h"
 #include "pm_tiny_utility.h"
 #include "persistence_worker.h"
 #include "daemon_config.h"
@@ -91,6 +92,8 @@ namespace pm_tiny {
         std::int64_t started_monotonic_ms = 0;
         bool subreaper_enabled = false;
         std::string subreaper_error;
+        lifecycle_event_log events;
+        std::unique_ptr<async_file_log> events_writer;
 
         int parse_cfg();
 
@@ -113,8 +116,8 @@ namespace pm_tiny {
         void mark_dependency_stopped(const prog_ptr_t &prog);
 
         int save_proc_to_cfg();
-        bool begin_save_proc_to_cfg();
-        bool poll_save_proc_to_cfg(int &result);
+        bool begin_save_proc_to_cfg(std::string &error);
+        bool poll_save_proc_to_cfg(persistence_result &result);
         bool persistence_busy() const;
         void wait_for_persistence();
 

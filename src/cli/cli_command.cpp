@@ -35,6 +35,19 @@ bool parse_integer(const std::string &text, int &value) {
     }
 }
 
+bool parse_unsigned_integer(const std::string &text, std::uint64_t &value) {
+    if (text.empty() || text.find_first_not_of("0123456789") != std::string::npos) return false;
+    try {
+        std::size_t consumed = 0;
+        const auto parsed = std::stoull(text, &consumed, 10);
+        if (consumed != text.size()) return false;
+        value = static_cast<std::uint64_t>(parsed);
+        return true;
+    } catch (const std::exception &) {
+        return false;
+    }
+}
+
 command_parse_result failure(std::string message) {
     command_parse_result result;
     result.error = std::move(message);
@@ -143,6 +156,14 @@ command_parse_result parse_start(const std::vector<std::string> &args) {
             if (!require_integer(result.command.start.restart_max_attempts)) return result;
         } else if (option == "--restart-reset-after-ms") {
             if (!require_integer(result.command.start.restart_reset_after_ms)) return result;
+        } else if (option == "--memory-limit-kb") {
+            if (!require_integer(result.command.start.memory_limit_kb)) return result;
+        } else if (option == "--memory-threshold-kb") {
+            if (!require_integer(result.command.start.memory_threshold_kb)) return result;
+        } else if (option == "--memory-threshold-samples") {
+            if (!require_integer(result.command.start.memory_threshold_samples)) return result;
+        } else if (option == "--memory-check-interval-s") {
+            if (!require_integer(result.command.start.memory_check_interval_s)) return result;
         } else {
             return failure("unknown start option: " + option);
         }
@@ -155,9 +176,10 @@ command_parse_result parse_start(const std::vector<std::string> &args) {
             s.restart_delay_ms != 1000 || s.restart_max_delay_ms != 30000 || s.restart_window_ms != 60000 ||
             s.restart_max_attempts != 10 || s.restart_reset_after_ms != 60000 || s.log_mode_explicit ||
             !s.log_dir.empty() || !s.log_file_name.empty() || s.log_max_size_kb != 4096 ||
-            s.log_archive_count != 3) {
-            return failure("definition options require `-- <executable> [args...]`");
-        }
+            s.log_archive_count != 3 || s.memory_limit_kb != 0 || s.memory_threshold_kb != 0 ||
+            s.memory_threshold_samples != 3 || s.memory_check_interval_s != 10) {
+        return failure("definition options require `-- <executable> [args...]`");
+    }
     }
     return result;
 }
@@ -193,6 +215,82 @@ command_parse_result parse_command_line(const std::vector<std::string> &args) {
         result.command.kind = command_kind::info;
         if (args.size() == 3 && args[2] == "--json") result.command.info_json = true;
         else if (args.size() != 2) return failure("unexpected info argument: " + args[2]);
+        return result;
+    }
+
+    if (name == "capabilities") {
+        result.command.kind = command_kind::capabilities;
+        if (args.size() != 3 || args[2] != "--json")
+            return failure("capabilities requires --json");
+        return result;
+    }
+
+    if (name == "wait") {
+        if (args.size() < 3 || args[2].empty() || args[2][0] == '-')
+            return failure("wait requires a process name");
+        result.command.kind = command_kind::wait;
+        result.command.name = args[2];
+        for (std::size_t i = 3; i < args.size(); ++i) {
+            const auto &option = args[i];
+            if (option == "--json") {
+                result.command.wait_json = true;
+            } else if (option == "--state") {
+                if (i + 1 >= args.size()) return failure("--state requires a value");
+                result.command.wait_state = lowercase(args[++i]);
+                static const char *states[] = {"offline", "online", "failed", "stopping", "stopped",
+                    "exited", "starting", "waiting", "deleting", "blocked"};
+                bool valid = false;
+                for (const auto *state : states) if (result.command.wait_state == state) valid = true;
+                if (!valid) return failure("--state has an unsupported process state");
+            } else if (option == "--timeout-ms" || option == "--interval-ms") {
+                if (i + 1 >= args.size()) return failure(option + " requires a value");
+                int value = 0;
+                if (!parse_integer(args[++i], value) || value < 0 || value > 3600000)
+                    return failure(option + " must be between 0 and 3600000");
+                if (option == "--timeout-ms") result.command.wait_timeout_ms = value;
+                else {
+                    if (value == 0) return failure("--interval-ms must be greater than 0");
+                    result.command.wait_interval_ms = value;
+                }
+            } else if (option == "--generation") {
+                if (i + 1 >= args.size()) return failure("--generation requires a value");
+                if (!parse_unsigned_integer(args[++i], result.command.wait_generation))
+                    return failure("--generation requires an unsigned integer");
+                result.command.wait_generation_set = true;
+            } else {
+                return failure("unexpected wait argument: " + option);
+            }
+        }
+        return result;
+    }
+
+    if (name == "events") {
+        result.command.kind = command_kind::events;
+        result.command.events_cursor = true;
+        for (std::size_t i = 2; i < args.size(); ++i) {
+            if (args[i] == "--json") {
+                result.command.events_json = true;
+            } else if (args[i] == "--limit") {
+                if (i + 1 >= args.size()) return failure("--limit requires a value");
+                int limit = 0;
+                if (!parse_integer(args[++i], limit)) {
+                    return failure("--limit requires an integer, got `" + args[i] + "`");
+                }
+                if (limit < 0) return failure("--limit must be >= 0");
+                result.command.events_limit = limit;
+            } else if (args[i] == "--after") {
+                if (i + 1 >= args.size()) return failure("--after requires a value");
+                if (!parse_unsigned_integer(args[++i], result.command.events_after))
+                    return failure("--after requires an unsigned integer");
+                result.command.events_after_set = true;
+            } else if (!args[i].empty() && args[i][0] == '-') {
+                return failure("unexpected events argument: " + args[i]);
+            } else if (!result.command.events_name.empty()) {
+                return failure("events accepts at most one process name");
+            } else {
+                result.command.events_name = args[i];
+            }
+        }
         return result;
     }
 
@@ -289,6 +387,9 @@ std::uint16_t command_protocol_type(command_kind kind) {
         case command_kind::version: return static_cast<std::uint16_t>(control_command::version);
         case command_kind::log: return static_cast<std::uint16_t>(control_command::log);
         case command_kind::inspect: return static_cast<std::uint16_t>(control_command::inspect);
+        case command_kind::events: return static_cast<std::uint16_t>(control_command::events_query);
+        case command_kind::wait: return static_cast<std::uint16_t>(control_command::list);
+        case command_kind::capabilities: return static_cast<std::uint16_t>(control_command::info);
         case command_kind::reload: return static_cast<std::uint16_t>(control_command::reload);
         case command_kind::quit: return static_cast<std::uint16_t>(control_command::quit);
         case command_kind::info: return static_cast<std::uint16_t>(control_command::info);
@@ -310,7 +411,10 @@ std::string command_usage(const std::string &executable, bool dynamic_start_supp
         << "  delete <name> [--no-list]\n"
         << "  log <name> [--history]\n"
         << "  inspect <name>\n"
+        << "  events [name] [--limit N] [--after EVENT_ID] [--json]\n"
+        << "  wait <name> [--state STATE] [--generation N] [--timeout-ms N] [--interval-ms N] [--json]\n"
         << "  info [--json]\n"
+        << "  capabilities --json\n"
         << "  save\n"
         << "  reload [--no-list]\n"
         << "  quit\n"
@@ -327,7 +431,9 @@ std::string command_usage(const std::string &executable, bool dynamic_start_supp
             << "  --log-mode split|combined --log-dir <dir> --log-file-name <name>\n"
             << "  --log-max-size-kb <n> --log-archive-count <n>\n"
             << "  --restart-delay-ms --restart-max-delay-ms --restart-window-ms\n"
-            << "  --restart-max-attempts --restart-reset-after-ms\n";
+            << "  --restart-max-attempts --restart-reset-after-ms\n"
+            << "  --memory-limit-kb <n> --memory-threshold-kb <n>\n"
+            << "  --memory-threshold-samples <n> --memory-check-interval-s <n>\n";
     }
     return out.str();
 }
