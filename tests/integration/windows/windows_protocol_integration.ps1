@@ -984,7 +984,9 @@ function Start-ConcurrentPm([string]$Label, [string[]]$Arguments) {
 
 function Wait-ConcurrentPm([object[]]$Processes, [string]$Context) {
     foreach ($process in $Processes) {
-        $process.WaitForExit()
+        if (-not $process.WaitForExit(30000)) {
+            throw "$Context command $($process.Id) did not finish within 30 seconds"
+        }
         if ($process.ExitCode -gt 1) {
             throw "$Context command exited with unexpected code $($process.ExitCode)"
         }

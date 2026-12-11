@@ -348,14 +348,16 @@ void ControlServer::handle_async_request(const std::shared_ptr<AsyncNamedPipeSes
             session->finish();
             return;
         }
-        auto loaded = load_program_configs(program_config_path_, app_environ_dir_);
-        if (!loaded.error_message.empty()) {
-            session->send(make_control_response(request, -1, "ERR " + loaded.error_message + "\n"));
+        const bool program_control_pending = std::any_of(pending_responses_.begin(), pending_responses_.end(),
+            [](const pending_response &pending) { return !pending.name.empty(); });
+        if (runtime_state_.reload_pending || should_stop_.load() || program_control_pending) {
+            session->send(make_control_response(request, -1, "ERR daemon is busy\n"));
             session->finish();
             return;
         }
-        if (runtime_state_.reload_pending || should_stop_.load()) {
-            session->send(make_control_response(request, -1, "ERR daemon is busy\n"));
+        auto loaded = load_program_configs(program_config_path_, app_environ_dir_);
+        if (!loaded.error_message.empty()) {
+            session->send(make_control_response(request, -1, "ERR " + loaded.error_message + "\n"));
             session->finish();
             return;
         }
@@ -426,11 +428,23 @@ void ControlServer::handle_async_request(const std::shared_ptr<AsyncNamedPipeSes
         session->finish();
         return;
     }
+    if (runtime_state_.reload_pending || should_stop_.load()) {
+        session->send(make_control_response(request, -1, "ERR daemon is busy\n"));
+        session->finish();
+        return;
+    }
     auto process = std::find_if(processes_.begin(), processes_.end(), [&](const ProcessHandle &item) {
         return item.config.name == decoded.name;
     });
     if (process == processes_.end()) {
         session->send(make_control_response(request, -1, "ERR process not found\n"));
+        session->finish();
+        return;
+    }
+    const bool program_control_pending = std::any_of(pending_responses_.begin(), pending_responses_.end(),
+        [&](const pending_response &pending) { return pending.name == decoded.name; });
+    if (program_control_pending || process->termination.phase() != termination_phase::none) {
+        session->send(make_control_response(request, -1, "ERR process operation busy\n"));
         session->finish();
         return;
     }
@@ -530,7 +544,7 @@ void ControlServer::poll_pending_responses() {
             complete = control_operation{operation_type, it->generation}.complete(state);
         }
         if (!complete) {
-            if (it->command == control_command::restart && it->show_log &&
+            if (it->command == control_command::restart &&
                 process != processes_.end() && !process->has_process &&
                 runtime_state_.dependencies.state(it->name) == dependency_runtime_state::failed) {
                 session->send(make_control_response(it->request, -1, "ERR failed to restart process\n"));
