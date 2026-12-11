@@ -250,7 +250,9 @@ void check_delayed_chld_sig(pm_tiny_server_t &tiny_server) {
                         if (p->mark_tree_draining() == pm_tiny::termination_action::send_term) {
                             p->signal_tree(SIGTERM);
                         }
-                        p->state = PM_TINY_PROG_STATE_REQUEST_STOP;
+                        if (p->state != PM_TINY_PROG_STATE_REQUEST_DELETE) {
+                            p->state = PM_TINY_PROG_STATE_REQUEST_STOP;
+                        }
                         p->instance.termination = pm_tiny::termination_phase::tree_draining;
                         continue;
                     }
@@ -472,14 +474,17 @@ void check_delayed_chld_sig(pm_tiny_server_t &tiny_server) {
         }
     }
 
-    for (auto &prog: pm_tiny_progs) {
+    for (auto prog : ordered_progs) {
         if (prog->state == PM_TINY_PROG_STATE_REQUEST_STOP
             || prog->state == PM_TINY_PROG_STATE_REQUEST_DELETE) {
             auto termination_action = prog->poll_termination();
             if (prog->instance.pid == -1 && prog->is_tree_empty()) {
                 prog->tree_controller->cleanup(prog->instance.tree);
                 prog->instance.termination = pm_tiny::termination_phase::completed;
+                const bool deleting = prog->state == PM_TINY_PROG_STATE_REQUEST_DELETE;
+                prog->set_state(deleting ? PM_TINY_PROG_STATE_EXIT : PM_TINY_PROG_STATE_STOPED);
                 prog->execute_penddingtasks(tiny_server);
+                if (deleting) tiny_server.remove_prog(prog);
             } else if (termination_action == pm_tiny::termination_action::send_kill) {
                 prog->async_force_kill();
             }

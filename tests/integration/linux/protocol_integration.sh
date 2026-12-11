@@ -264,7 +264,7 @@ grep -q '^schema: 1$' "$TMP/environ/persisted.yaml"
 wait "$DAEMON_PID"
 "$BIN/pm_tiny" -c "$TMP/pm_tiny.yaml" > "$TMP/restart.out" 2>&1 &
 DAEMON_PID=$!
-for _ in $(seq 1 50); do [[ -S "$TMP/pm.sock" ]] && break; sleep .05; done
+wait_for_control_recovery
 for _ in $(seq 1 20); do
     kill -HUP "$DAEMON_PID"
     kill -ALRM "$DAEMON_PID"
@@ -428,6 +428,7 @@ done
 grep -q second "$TMP/bad-log-parent/child/log_degrade_stdout.log"
 "$BIN/pm" inspect log_degrade | grep -q 'log_degraded.*N'
 "$BIN/pm" delete log_degrade --no-list >/dev/null
+"$BIN/pm" ls --json | python3 -c 'import json,sys; assert all(p["name"] != "log_degrade" for p in json.load(sys.stdin)["processes"])'
 
 "$BIN/pm" start log_interrupt --no-daemon -- /usr/bin/sleep 30 >/dev/null
 "$BIN/pm" start log_interrupt_busy --no-daemon -- /usr/bin/yes >/dev/null

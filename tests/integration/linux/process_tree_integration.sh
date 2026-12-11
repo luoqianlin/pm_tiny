@@ -68,6 +68,17 @@ for _ in $(seq 1 30); do
 done
 assert_gone "$TMP/orphan.pids"
 
+"$BIN/pm" start tree_delete --no-daemon --no-pty --kill-timeout 1 -- /bin/sh -c '
+    trap "exit 0" TERM
+    /bin/sh -c '\''trap "" TERM; echo "$$" > "$1"; exec sleep 30'\'' sh "$1" &
+    wait
+' sh "$TMP/delete.pids" >/dev/null
+for _ in $(seq 1 50); do [[ -s "$TMP/delete.pids" ]] && break; sleep .05; done
+[[ -s "$TMP/delete.pids" ]]
+"$BIN/pm" delete tree_delete --no-list >/dev/null
+assert_gone "$TMP/delete.pids"
+"$BIN/pm" ls --json | python3 -c 'import json,sys; assert all(p["name"] != "tree_delete" for p in json.load(sys.stdin)["processes"])'
+
 "$BIN/pm" quit >/dev/null
 wait "$DAEMON_PID"
 DAEMON_PID=""
